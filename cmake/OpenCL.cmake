@@ -120,15 +120,18 @@ if (ENABLE_OPENCL)
         include(FetchContent)
         FetchContent_Declare (OpenCL-Headers
             GIT_REPOSITORY https://github.com/KhronosGroup/OpenCL-Headers
-            GIT_TAG v2024.05.08
+            # v2026.05.29, pinned by commit so a moved tag cannot change the build
+            GIT_TAG 6fe718c31a45fe25151362a72ef041c3a1047cbd
         )
         FetchContent_Declare (OpenCL-ICD-Loader
             GIT_REPOSITORY https://github.com/KhronosGroup/OpenCL-ICD-Loader
-            GIT_TAG v2024.05.08
+            # v2026.05.29, pinned by commit so a moved tag cannot change the build
+            GIT_TAG b7bd2803acc779c03d96588e9ca9e9568a18698a
         )
         FetchContent_Declare (OpenCL-CLHPP
             GIT_REPOSITORY https://github.com/KhronosGroup/OpenCL-CLHPP
-            GIT_TAG v2024.05.08
+            # v2026.05.29, pinned by commit so a moved tag cannot change the build
+            GIT_TAG 5661a0efc215b1e05d3b90315c64f670101fdbde
         )
         FetchContent_MakeAvailable(OpenCL-Headers OpenCL-ICD-Loader OpenCL-CLHPP)
         target_include_directories (qrack PUBLIC ${CMAKE_BIN_DIR}/_deps/opencl-headers-src/ ${CMAKE_BIN_DIR}/_deps/opencl-clhpp-src/include/)

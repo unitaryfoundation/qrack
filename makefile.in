@@ -5,7 +5,14 @@ clean-cmake:
 	rm -f CMakeCache.txt
 	rm -f *.cmake
 
+# 'clean' moves this tree up one level and empties the current directory, so
+# only run it from inside a Debian packaging tree that this build configured.
 clean:
+	@test -f ./CMakeLists.txt && test -f ./makefile.in && test -d ./debian || \
+		{ echo "makefile: refusing destructive clean outside a Qrack Debian packaging tree ($(CURDIR))" >&2; exit 1; }
+	@test "$(abspath $(CURDIR))" != "/" && test "$(abspath $(CURDIR)/..)" != "/" && \
+		test "$(abspath $(CURDIR))" != "$(abspath $(HOME))" || \
+		{ echo "makefile: refusing destructive clean in $(CURDIR)" >&2; exit 1; }
 	rm -f -r CMakeFiles
 	rm -f CMakeCache.txt
 	rm -f *.cmake
@@ -17,8 +24,8 @@ clean:
 	rm -f debian/*.docs
 	rm -f include/common/config.h
 	rm -f *.pc
-	cp -r * ../
-	rm -r -f *
+	cp -r -- ./* ../
+	rm -r -f -- ./*
 	cmake -DCMAKE_PROJECT_VERSION=@CMAKE_PROJECT_VERSION@ -DCMAKE_INSTALL_PREFIX=@CMAKE_INSTALL_PREFIX@ -DCMAKE_INSTALL_LIBDIR=@CMAKE_INSTALL_LIBDIR@ -DENABLE_MAKE_CLEAN_OVERRIDE=OFF -DPACK_DEBIAN=ON -DCPP_STD=@CPP_STD@ -DENABLE_RDRAND=@ENABLE_RDRAND@ -DENABLE_DEVRAND=@ENABLE_DEVRAND@ -DSEED_DEVRAND=@SEED_DEVRAND@ -DENABLE_RNDFILE=@ENABLE_RNDFILE@ -DENABLE_OPENCL=@ENABLE_OPENCL@ -DENABLE_CUDA=@ENABLE_CUDA@ -DQBCAPPOW=@QBCAPPOW@ -DUINTPOW=@UINTPOW@ -DFPPOW=@FPPOW@ ..
-	make clean
+	$(MAKE) clean
 	cmake -DENABLE_MAKE_CLEAN_OVERRIDE=ON ..

@@ -487,6 +487,9 @@ if (NOT MSVC)
     )
 endif (NOT MSVC)
 
+# Must follow every target declaration in this directory.
+include ("cmake/Hardening.cmake")
+
 include(InstallRequiredSystemLibraries)
 set(CPACK_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
     OWNER_READ OWNER_WRITE OWNER_EXECUTE
