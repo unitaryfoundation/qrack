@@ -68,22 +68,46 @@ public:
         // Intentionally left blank.
     }
 
-    virtual complex read(const bitCapInt& i) { throw std::logic_error("Statevector::read() has no default implementation!"); }
+    virtual complex read(const bitCapInt& i)
+    {
+        throw std::logic_error("Statevector::read() has no default implementation!");
+    }
 #if ENABLE_COMPLEX_X2
-    virtual complex2 read2(const bitCapInt& i1, const bitCapInt& i2) { throw std::logic_error("Statevector::read2() has no default implementation!"); }
+    virtual complex2 read2(const bitCapInt& i1, const bitCapInt& i2)
+    {
+        throw std::logic_error("Statevector::read2() has no default implementation!");
+    }
 #endif
-    virtual void write(const bitCapInt& i, const complex& c) { throw std::logic_error("Statevector::write() has no default implementation!"); }
+    virtual void write(const bitCapInt& i, const complex& c)
+    {
+        throw std::logic_error("Statevector::write() has no default implementation!");
+    }
     /// Optimized "write" that is only guaranteed to write if either amplitude is nonzero. (Useful for the result of 2x2
     /// tensor slicing.)
-    virtual void write2(const bitCapInt& i1, const complex& c1, const bitCapInt& i2, const complex& c2) { throw std::logic_error("Statevector::write2() has no default implementation!"); }
+    virtual void write2(const bitCapInt& i1, const complex& c1, const bitCapInt& i2, const complex& c2)
+    {
+        throw std::logic_error("Statevector::write2() has no default implementation!");
+    }
 
 #ifdef QRACK_SV_USE_OVERLOAD
-    virtual complex read(const size_t& i) { throw std::logic_error("Statevector::read() has no default implementation!"); }
+    virtual complex read(const size_t& i)
+    {
+        throw std::logic_error("Statevector::read() has no default implementation!");
+    }
 #if ENABLE_COMPLEX_X2
-    virtual complex2 read2(const size_t& i1, const size_t& i2) { throw std::logic_error("Statevector::read2() has no default implementation!"); }
+    virtual complex2 read2(const size_t& i1, const size_t& i2)
+    {
+        throw std::logic_error("Statevector::read2() has no default implementation!");
+    }
 #endif
-    virtual void write(const size_t& i, const complex& c) { throw std::logic_error("Statevector::write() has no default implementation!"); }
-    virtual void write2(const size_t& i1, const complex& c1, const size_t& i2, const complex& c2) { throw std::logic_error("Statevector::write2() has no default implementation!"); }
+    virtual void write(const size_t& i, const complex& c)
+    {
+        throw std::logic_error("Statevector::write() has no default implementation!");
+    }
+    virtual void write2(const size_t& i1, const complex& c1, const size_t& i2, const complex& c2)
+    {
+        throw std::logic_error("Statevector::write2() has no default implementation!");
+    }
 #endif
 
     virtual void clear() = 0;

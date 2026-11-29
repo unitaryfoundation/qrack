@@ -1226,8 +1226,8 @@ void QEngineCPU::UniformParityRZ(const bitCapInt& mask, real1_f angle)
             const bitCapIntOcl maskOcl = (bitCapIntOcl)(uint64_t)mask;
             ParallelFunc fn = [&](const size_t& lcv, const unsigned& cpu) {
                 const bitCapIntOcl lcvOcl = (bitCapIntOcl)(uint64_t)lcv;
-                stateVec->write(lcv,
-                    stateVec->read(lcv) * ((popCountOcl(lcvOcl & maskOcl) & 1U) ? phaseFac : phaseFacAdj));
+                stateVec->write(
+                    lcv, stateVec->read(lcv) * ((popCountOcl(lcvOcl & maskOcl) & 1U) ? phaseFac : phaseFacAdj));
             };
             par_for(0U, maxQPowerOcl, fn);
         }
@@ -1269,8 +1269,7 @@ void QEngineCPU::CUniformParityRZ(const std::vector<bitLenInt>& cControls, const
         par_for_mask(0U, maxQPowerOcl, controlPowers, [&](const size_t& lcv, const unsigned& cpu) {
             const bitCapIntOcl lcvOcl = (bitCapIntOcl)(uint64_t)lcv;
             stateVec->write(controlMask | lcv,
-                stateVec->read(controlMask | lcv) *
-                    ((popCountOcl(lcvOcl & maskOcl) & 1U) ? phaseFac : phaseFacAdj));
+                stateVec->read(controlMask | lcv) * ((popCountOcl(lcvOcl & maskOcl) & 1U) ? phaseFac : phaseFacAdj));
         });
     });
 }

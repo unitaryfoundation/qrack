@@ -75,7 +75,10 @@ if (ENABLE_HARDENING)
         endif (QRACK_HAS_DYNAMIC_OBJECT_SIZE)
 
         qrack_harden_cxx_flag (-fstack-protector-strong QRACK_HAS_STACK_PROTECTOR_STRONG)
-        qrack_harden_cxx_flag (-fstack-clash-protection QRACK_HAS_STACK_CLASH_PROTECTION)
+        if (NOT APPLE)
+            qrack_harden_cxx_flag (-fstack-clash-protection QRACK_HAS_STACK_CLASH_PROTECTION)
+        endif (NOT APPLE)
+        
         if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86|x86)$")
             qrack_harden_cxx_flag (-fcf-protection=full QRACK_HAS_CF_PROTECTION)
         elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT APPLE)

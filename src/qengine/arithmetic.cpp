@@ -446,7 +446,8 @@ void QEngineCPU::MULDIV(const IOFn& inFn, const IOFn& outFn, const bitCapInt& to
         const size_t mulInt = ((lcv & inOutMask) >> inOutStart) * toMulOcl;
         const size_t mulRes =
             ((mulInt & lowMask) << inOutStart) | (((mulInt & highMask) >> length) << carryStart) | otherRes;
-        nStateVec->write(outFn((bitCapIntOcl)lcv, (bitCapIntOcl)mulRes), stateVec->read(inFn((bitCapIntOcl)lcv, (bitCapIntOcl)mulRes)));
+        nStateVec->write(outFn((bitCapIntOcl)lcv, (bitCapIntOcl)mulRes),
+            stateVec->read(inFn((bitCapIntOcl)lcv, (bitCapIntOcl)mulRes)));
     });
 
     ResetStateVec(nStateVec);
@@ -529,7 +530,8 @@ void QEngineCPU::CMULDIV(const IOFn& inFn, const IOFn& outFn, const bitCapInt& t
         const size_t mulRes = ((mulInt & lowMask) << inOutStart) | (((mulInt & highMask) >> length) << carryStart) |
             otherRes | controlMask;
         const size_t origRes = lcv | controlMask;
-        nStateVec->write(outFn((bitCapIntOcl)origRes, (bitCapIntOcl)mulRes), stateVec->read(inFn((bitCapIntOcl)origRes, (bitCapIntOcl)mulRes)));
+        nStateVec->write(outFn((bitCapIntOcl)origRes, (bitCapIntOcl)mulRes),
+            stateVec->read(inFn((bitCapIntOcl)origRes, (bitCapIntOcl)mulRes)));
 
         nStateVec->write(lcv, stateVec->read(lcv));
         size_t partControlMask;
@@ -658,7 +660,8 @@ void QEngineCPU::POWModNOut(
     }
 
     const bitCapIntOcl toModOcl = (bitCapIntOcl)(uint64_t)toMod;
-    ModNOut([&toModOcl](const size_t& inInt) { return intPowOcl(toModOcl, (bitCapIntOcl)inInt); }, modN, inStart, outStart, length);
+    ModNOut([&toModOcl](const size_t& inInt) { return intPowOcl(toModOcl, (bitCapIntOcl)inInt); }, modN, inStart,
+        outStart, length);
 }
 
 void QEngineCPU::CModNOut(const MFn& kernelFn, const bitCapInt& modN, const bitLenInt& inStart,
@@ -761,8 +764,8 @@ void QEngineCPU::CPOWModNOut(const bitCapInt& toMod, const bitCapInt& modN, bitL
     }
 
     const bitCapIntOcl toModOcl = (bitCapIntOcl)(uint64_t)toMod;
-    CModNOut([&toModOcl](const size_t& inInt) { return intPowOcl(toModOcl, (bitCapIntOcl)inInt); }, modN, inStart, outStart, length,
-        controls);
+    CModNOut([&toModOcl](const size_t& inInt) { return intPowOcl(toModOcl, (bitCapIntOcl)inInt); }, modN, inStart,
+        outStart, length, controls);
 }
 
 #if ENABLE_BCD
