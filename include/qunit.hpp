@@ -596,6 +596,7 @@ public:
         return unit->ProbAllRdm(roundRz, perm);
     }
     virtual real1_f ProbParity(const bitCapInt& mask);
+    virtual real1_f ProbMask(const bitCapInt& mask, const bitCapInt& permutation);
     virtual bool ForceMParity(const bitCapInt& mask, bool result, bool doForce = true);
     virtual real1_f SumSqrDiff(QInterfacePtr toCompare)
     {

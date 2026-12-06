@@ -318,6 +318,20 @@ public:
         RunAsAmplitudes([&](QInterfacePtr ls) { toRet = ls->Prob(qubit); }, { qubit });
         return toRet;
     }
+    real1_f ProbMask(const bitCapInt& mask, const bitCapInt& permutation)
+    {
+        // Delegate to the layer stack (instead of QInterface's 2^n ProbAll() loop), flushing only the
+        // past light cone of the masked qubits, as Prob() does for one qubit.
+        std::set<bitLenInt> qubits;
+        for (bitLenInt i = 0U; i < qubitCount; ++i) {
+            if (bi_and_1(mask >> i)) {
+                qubits.insert(i);
+            }
+        }
+        real1_f toRet;
+        RunAsAmplitudes([&](QInterfacePtr ls) { toRet = ls->ProbMask(mask, permutation); }, qubits);
+        return toRet;
+    }
     real1_f ProbAll(const bitCapInt& fullRegister)
     {
         real1_f toRet;

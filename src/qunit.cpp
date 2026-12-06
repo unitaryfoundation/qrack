@@ -1174,6 +1174,65 @@ real1_f QUnit::ProbParity(const bitCapInt& mask)
     return (real1_f)oddChance;
 }
 
+real1_f QUnit::ProbMask(const bitCapInt& mask, const bitCapInt& permutation)
+{
+    // QInterface::ProbMask() sums ProbAll() over all 2^n basis states of the whole register. QUnit's
+    // separable units are a tensor product, so the joint probability of the masked qubits is exactly
+    // the product, over units, of each unit's own ProbMask() on its mapped sub-mask (and Prob() for
+    // shards with no unit): cost per unit, never 2^n over the register, and no units are merged.
+    if (mask >= maxQPower) {
+        throw std::invalid_argument("QUnit::ProbMask mask out-of-bounds!");
+    }
+
+    if (bi_compare_0(mask) == 0) {
+        return ONE_R1_F;
+    }
+
+    if (isPowerOfTwo(mask)) {
+        const real1_f p = Prob(log2(mask));
+        return (bi_compare_0(permutation & mask) != 0) ? p : (ONE_R1_F - p);
+    }
+
+    bitCapInt nV = mask;
+    std::vector<bitLenInt> qIndices;
+    for (bitCapInt v = mask; bi_compare_0(v) != 0; v = nV) {
+        bi_and_ip(&nV, v - ONE_BCI); // clear the least significant bit set
+        qIndices.push_back(log2((v ^ nV) & v));
+        ToPermBasisProb(qIndices.back());
+    }
+
+    std::map<QInterfacePtr, bitCapInt> unitMasks;
+    std::map<QInterfacePtr, bitCapInt> unitPerms;
+    real1 prob = ONE_R1;
+    for (const bitLenInt& qIndex : qIndices) {
+        QEngineShard& shard = shards[qIndex];
+        const bool bit = bi_compare_0(permutation & pow2(qIndex)) != 0;
+        if (!shard.unit) {
+            const real1 p1 = (real1)shard.Prob();
+            prob *= bit ? p1 : (ONE_R1 - p1);
+            continue;
+        }
+        if (unitMasks.find(shard.unit) == unitMasks.end()) {
+            unitMasks[shard.unit] = ZERO_BCI;
+            unitPerms[shard.unit] = ZERO_BCI;
+        }
+        const bitCapInt offset = pow2(shard.mapped);
+        bi_or_ip(&(unitMasks[shard.unit]), offset);
+        if (bit) {
+            bi_or_ip(&(unitPerms[shard.unit]), offset);
+        }
+    }
+
+    for (auto it = unitMasks.begin(); it != unitMasks.end(); ++it) {
+        if (prob <= ZERO_R1) {
+            break;
+        }
+        prob *= (real1)it->first->ProbMask(it->second, unitPerms[it->first]);
+    }
+
+    return clampProb((real1_f)prob);
+}
+
 bool QUnit::ForceMParity(const bitCapInt& mask, bool result, bool doForce)
 {
     if (mask >= maxQPower) {
