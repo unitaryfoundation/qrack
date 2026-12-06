@@ -46,9 +46,13 @@ void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<doub
 }
 #endif
 
+#if QRACK_ENABLE_CLBLAST && ((FPPOW == 5) || (FPPOW == 6))
+#define QRACK_QBRIDGE_DEVICE 1
+#endif
+
 namespace Qrack {
 
-#if QRACK_QBRIDGE_BLAS
+#if QRACK_QBRIDGE_DEVICE && QRACK_QBRIDGE_BLAS
 // Precision-matched CBLAS calls (row-major), resolved by overload on real1: c* for float, z* for double.
 static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<float>* A, int lda,
     const std::complex<float>* B, int ldb, std::complex<float>* C, int ldc)
@@ -75,7 +79,7 @@ static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::compl
 }
 #endif
 
-#if QRACK_QBRIDGE_LAPACK
+#if QRACK_QBRIDGE_DEVICE && QRACK_QBRIDGE_LAPACK
 // Precision-matched Hermitian eigensolver: cheevd for float, zheevd for double.
 static inline void qbridgeHeevd(const int* n, std::complex<float>* a, float* w, std::complex<float>* work,
     const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
@@ -515,10 +519,6 @@ static void QBridgeMirrorUpper(std::vector<complex>& G, size_t w)
 // precision (real1), copied to the device, reduced there by CHERK/CGEMM (ZHERK/ZGEMM for FPPOW=6), and
 // only the small Gram matrix or the projected chunk is copied back. Uploads are blocking, so the host
 // gathers chunk i + 1 while the device computes chunk i.
-
-#if QRACK_ENABLE_CLBLAST && ((FPPOW == 5) || (FPPOW == 6))
-#define QRACK_QBRIDGE_DEVICE 1
-#endif
 
 #if QRACK_QBRIDGE_DEVICE
 // Device chunk: about 2^22 complex elements per buffer.
