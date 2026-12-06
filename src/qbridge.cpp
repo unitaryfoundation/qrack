@@ -37,22 +37,22 @@
 #define QRACK_QBRIDGE_LAPACK 1
 // LAPACK's Hermitian divide-and-conquer eigensolvers (Fortran symbols; trailing hidden string lengths).
 extern "C" {
+#if FPPOW == 5
 void cheevd_(const char* jobz, const char* uplo, const int* n, std::complex<float>* a, const int* lda, float* w,
     std::complex<float>* work, const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork,
     int* info, size_t jobzLen, size_t uploLen);
+#elif FPPOW == 6
 void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda, double* w,
     std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork,
     int* info, size_t jobzLen, size_t uploLen);
 }
 #endif
-
-#if QRACK_ENABLE_CLBLAST && ((FPPOW == 5) || (FPPOW == 6))
-#define QRACK_QBRIDGE_DEVICE 1
 #endif
 
 namespace Qrack {
 
-#if QRACK_QBRIDGE_DEVICE && QRACK_QBRIDGE_BLAS
+#if QRACK_QBRIDGE_BLAS
+#if FPPOW == 5
 // Precision-matched CBLAS calls (row-major), resolved by overload on real1: c* for float, z* for double.
 static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<float>* A, int lda,
     const std::complex<float>* B, int ldb, std::complex<float>* C, int ldc)
@@ -60,17 +60,18 @@ static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const st
     const std::complex<float> one(1.0f, 0.0f), zero(0.0f, 0.0f);
     cblas_cgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
 }
-static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<double>* A, int lda,
-    const std::complex<double>* B, int ldb, std::complex<double>* C, int ldc)
-{
-    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
-    cblas_zgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
-}
 // C (upper) += op(A)^H-style rank-k update: C += A^H A (t = CblasConjTrans) or A A^H (t = CblasNoTrans).
 static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<float>* A, int lda,
     std::complex<float>* C, int ldc)
 {
     cblas_cherk(CblasRowMajor, CblasUpper, t, n, k, 1.0f, A, lda, 1.0f, C, ldc);
+}
+#elif FPPOW == 6
+static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<double>* A, int lda,
+    const std::complex<double>* B, int ldb, std::complex<double>* C, int ldc)
+{
+    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
+    cblas_zgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
 }
 static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<double>* A, int lda,
     std::complex<double>* C, int ldc)
@@ -78,19 +79,23 @@ static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::compl
     cblas_zherk(CblasRowMajor, CblasUpper, t, n, k, 1.0, A, lda, 1.0, C, ldc);
 }
 #endif
+#endif
 
-#if QRACK_QBRIDGE_DEVICE && QRACK_QBRIDGE_LAPACK
+#if QRACK_QBRIDGE_LAPACK
+#if FPPOW == 5
 // Precision-matched Hermitian eigensolver: cheevd for float, zheevd for double.
 static inline void qbridgeHeevd(const int* n, std::complex<float>* a, float* w, std::complex<float>* work,
     const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
 {
     cheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
 }
+#elif FPPOW == 6
 static inline void qbridgeHeevd(const int* n, std::complex<double>* a, double* w, std::complex<double>* work,
     const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
 {
     zheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
 }
+#endif
 #endif
 
 // Relative singular-value floor treated as exactly zero (patch kets are single precision by default).
@@ -519,6 +524,10 @@ static void QBridgeMirrorUpper(std::vector<complex>& G, size_t w)
 // precision (real1), copied to the device, reduced there by CHERK/CGEMM (ZHERK/ZGEMM for FPPOW=6), and
 // only the small Gram matrix or the projected chunk is copied back. Uploads are blocking, so the host
 // gathers chunk i + 1 while the device computes chunk i.
+
+#if QRACK_ENABLE_CLBLAST && ((FPPOW == 5) || (FPPOW == 6))
+#define QRACK_QBRIDGE_DEVICE 1
+#endif
 
 #if QRACK_QBRIDGE_DEVICE
 // Device chunk: about 2^22 complex elements per buffer.
