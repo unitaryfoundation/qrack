@@ -1,0 +1,243 @@
+--- a/src/qbridge.cpp
++++ b/src/qbridge.cpp
+@@ -17,7 +17,11 @@
+ #include <future>
+ #include <numeric>
+ 
+-#if QRACK_ENABLE_BLAS
++// CBLAS and LAPACK are used only in single (FPPOW=5) or double (FPPOW=6) precision, matching real1: the
++// complex routines take untyped pointers, so a precision mismatch would compile and silently compute
++// garbage. Any other FPPOW (e.g. FP16) uses QBridge's built-in loops and eigensolver.
++#if QRACK_ENABLE_BLAS && ((FPPOW == 5) || (FPPOW == 6))
++#define QRACK_QBRIDGE_BLAS 1
+ #include <cblas.h>
+ #endif
+ 
+@@ -26,15 +30,62 @@
+ #include <clblast_c.h>
+ #endif
+ 
+-#if QRACK_ENABLE_LAPACK
+-// LAPACK's Hermitian divide-and-conquer eigensolver (Fortran symbol; trailing hidden string lengths).
+-extern "C" void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda,
+-    double* w, std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork,
+-    const int* liwork, int* info, size_t jobzLen, size_t uploLen);
++#if QRACK_ENABLE_LAPACK && ((FPPOW == 5) || (FPPOW == 6))
++#define QRACK_QBRIDGE_LAPACK 1
++// LAPACK's Hermitian divide-and-conquer eigensolvers (Fortran symbols; trailing hidden string lengths).
++extern "C" {
++void cheevd_(const char* jobz, const char* uplo, const int* n, std::complex<float>* a, const int* lda, float* w,
++    std::complex<float>* work, const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork,
++    int* info, size_t jobzLen, size_t uploLen);
++void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda, double* w,
++    std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork,
++    int* info, size_t jobzLen, size_t uploLen);
++}
+ #endif
+ 
+ namespace Qrack {
+ 
++#if QRACK_QBRIDGE_BLAS
++// Precision-matched CBLAS calls (row-major), resolved by overload on real1: c* for float, z* for double.
++static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<float>* A, int lda,
++    const std::complex<float>* B, int ldb, std::complex<float>* C, int ldc)
++{
++    const std::complex<float> one(1.0f, 0.0f), zero(0.0f, 0.0f);
++    cblas_cgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
++}
++static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<double>* A, int lda,
++    const std::complex<double>* B, int ldb, std::complex<double>* C, int ldc)
++{
++    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
++    cblas_zgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
++}
++// C (upper) += op(A)^H-style rank-k update: C += A^H A (t = CblasConjTrans) or A A^H (t = CblasNoTrans).
++static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<float>* A, int lda,
++    std::complex<float>* C, int ldc)
++{
++    cblas_cherk(CblasRowMajor, CblasUpper, t, n, k, 1.0f, A, lda, 1.0f, C, ldc);
++}
++static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<double>* A, int lda,
++    std::complex<double>* C, int ldc)
++{
++    cblas_zherk(CblasRowMajor, CblasUpper, t, n, k, 1.0, A, lda, 1.0, C, ldc);
++}
++#endif
++
++#if QRACK_QBRIDGE_LAPACK
++// Precision-matched Hermitian eigensolver: cheevd for float, zheevd for double.
++static inline void qbridgeHeevd(const int* n, std::complex<float>* a, float* w, std::complex<float>* work,
++    const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
++{
++    cheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
++}
++static inline void qbridgeHeevd(const int* n, std::complex<double>* a, double* w, std::complex<double>* work,
++    const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
++{
++    zheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
++}
++#endif
++
+ // Relative singular-value floor treated as exactly zero (patch kets are single precision by default).
+ static const real1 QBRIDGE_TOL = FP_NORM_EPSILON;
+ 
+@@ -84,9 +135,8 @@
+     if (!m || !n) {
+         return;
+     }
+-#if QRACK_ENABLE_BLAS
+-    cblas_zgemm(CblasRowMajor, conjA ? CblasConjTrans : CblasNoTrans, CblasNoTrans, (int)m, (int)n, (int)k, &ONE_CMPLX, A,
+-        (int)lda, B, (int)ldb, &ZERO_CMPLX, C, (int)n);
++#if QRACK_QBRIDGE_BLAS
++    qbridgeGemm(conjA ? CblasConjTrans : CblasNoTrans, (int)m, (int)n, (int)k, A, (int)lda, B, (int)ldb, C, (int)n);
+ #else
+     std::fill(C, C + m * n, ZERO_CMPLX);
+     for (size_t i = 0U; i < m; ++i) {
+@@ -685,7 +735,7 @@
+         return;
+     }
+     const size_t chunk = std::max<size_t>(1U, std::min(n, QBridgeChunk(w)));
+-#if QRACK_ENABLE_BLAS
++#if QRACK_QBRIDGE_BLAS
+     // Sequential chunks; the BLAS library threads each HERK, and the gather is split across threads.
+     std::vector<complex> buf(chunk * w);
+     for (size_t b = 0U; b < n; b += chunk) {
+@@ -694,13 +744,7 @@
+         ParRange(k, 256U, [&](size_t b2, size_t e2, unsigned th) {
+             gather(b + b2, b + e2, buf.data() + (tall ? (b2 * ld) : b2), ld);
+         });
+-        if (tall) {
+-            cblas_zherk(CblasRowMajor, CblasUpper, CblasConjTrans, (int)w, (int)k, ONE_R1, buf.data(), (int)ld, ONE_R1,
+-                G.data(), (int)w);
+-        } else {
+-            cblas_zherk(CblasRowMajor, CblasUpper, CblasNoTrans, (int)w, (int)k, ONE_R1, buf.data(), (int)ld, ONE_R1,
+-                G.data(), (int)w);
+-        }
++        qbridgeHerk(tall ? CblasConjTrans : CblasNoTrans, (int)w, (int)k, buf.data(), (int)ld, G.data(), (int)w);
+     }
+ #else
+     // One contiguous item range per thread, streamed in chunks, with a partial (upper) Gram per thread.
+@@ -763,7 +807,7 @@
+         return;
+     }
+     const size_t chunk = std::max<size_t>(1U, std::min(n, QBridgeChunk(std::max(wIn, wOut))));
+-#if QRACK_ENABLE_BLAS
++#if QRACK_QBRIDGE_BLAS
+     std::vector<complex> in(chunk * wIn), out(chunk * wOut);
+     for (size_t b = 0U; b < n; b += chunk) {
+         const size_t e = std::min(n, b + chunk), k = e - b;
+@@ -772,11 +816,11 @@
+             gather(b + b2, b + e2, in.data() + (tall ? (b2 * ldIn) : b2), ldIn);
+         });
+         if (tall) {
+-            cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)k, (int)wOut, (int)wIn, &ONE_CMPLX, in.data(),
+-                (int)ldIn, mat.data(), (int)wOut, &ZERO_CMPLX, out.data(), (int)ldOut);
++            qbridgeGemm(CblasNoTrans, (int)k, (int)wOut, (int)wIn, in.data(), (int)ldIn, mat.data(), (int)wOut,
++                out.data(), (int)ldOut);
+         } else {
+-            cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)wOut, (int)k, (int)wIn, &ONE_CMPLX, mat.data(),
+-                (int)wIn, in.data(), (int)ldIn, &ZERO_CMPLX, out.data(), (int)ldOut);
++            qbridgeGemm(CblasNoTrans, (int)wOut, (int)k, (int)wIn, mat.data(), (int)wIn, in.data(), (int)ldIn,
++                out.data(), (int)ldOut);
+         }
+         ParRange(k, 256U, [&](size_t b2, size_t e2, unsigned th) {
+             scatter(b + b2, b + e2, out.data() + (tall ? (b2 * ldOut) : b2), ldOut);
+@@ -1286,7 +1330,7 @@
+ 
+ void QBridge::EighDesc(std::vector<complex>& A, size_t n, std::vector<real1>& lam, std::vector<complex>& V)
+ {
+-#if QRACK_ENABLE_LAPACK
++#if QRACK_QBRIDGE_LAPACK
+     if (n > 1U) {
+         // Row-major A read as column-major is A^T = conj(A): same eigenvalues, conjugated eigenvectors.
+         const int N = (int)n;
+@@ -1295,15 +1339,14 @@
+         complex wq;
+         real1 rq;
+         int iq;
+-        zheevd_("V", "U", &N, A.data(), &N, w.data(), &wq, &lwork, &rq, &lrwork, &iq, &liwork, &info, 1U, 1U);
++        qbridgeHeevd(&N, A.data(), w.data(), &wq, &lwork, &rq, &lrwork, &iq, &liwork, &info);
+         lwork = (int)wq.real();
+         lrwork = (int)rq;
+         liwork = iq;
+         std::vector<complex> work(std::max(1, lwork));
+         std::vector<real1> rwork(std::max(1, lrwork));
+         std::vector<int> iwork(std::max(1, liwork));
+-        zheevd_("V", "U", &N, A.data(), &N, w.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
+-            &info, 1U, 1U);
++        qbridgeHeevd(&N, A.data(), w.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork, &info);
+         if (!info) {
+             // Ascending -> descending; Z column c (column-major) -> V column, conjugated.
+             lam.resize(n);
+@@ -1317,7 +1360,7 @@
+             }
+             return;
+         }
+-        throw std::runtime_error("QBridge::EighDesc: LAPACK zheevd failed!");
++        throw std::runtime_error("QBridge::EighDesc: LAPACK ?heevd failed!");
+     }
+ #endif
+     // Hermitian eigensolver, as LAPACK does it, without LAPACK:
+--- a/cmake/Blas.cmake
++++ b/cmake/Blas.cmake
+@@ -12,25 +12,42 @@
+         target_compile_definitions (qrack PUBLIC QRACK_ENABLE_BLAS=1)
+         message ("CBLAS (for QBridge) is: ON (${BLAS_LIBRARIES}; header in ${CBLAS_INCLUDE_DIR})")
+ 
+-        # LAPACK's zheevd for the bond-sized Hermitian eigensolver: in the BLAS library itself (OpenBLAS,
+-        # MKL), or a separate LAPACK if one is found. Otherwise QBridge keeps its built-in eigensolver.
+-        include (CheckFunctionExists)
+-        set (CMAKE_REQUIRED_LIBRARIES ${BLAS_LIBRARIES})
+-        check_function_exists (zheevd_ QRACK_BLAS_HAS_ZHEEVD)
+-        unset (CMAKE_REQUIRED_LIBRARIES)
+-        if (QRACK_BLAS_HAS_ZHEEVD)
+-            target_compile_definitions (qrack PUBLIC QRACK_ENABLE_LAPACK=1)
+-            message ("LAPACK (for QBridge) is: ON (zheevd from the BLAS library)")
+-        else (QRACK_BLAS_HAS_ZHEEVD)
+-            find_package (LAPACK)
+-            if (LAPACK_FOUND)
+-                target_link_libraries (qrack PUBLIC ${LAPACK_LIBRARIES})
++        # LAPACK's Hermitian eigensolver for the bond-sized eigenproblems, in real1's precision: cheevd for
++        # FPPOW=5, zheevd for FPPOW=6 (FPPOW is cached later, in FpMath.cmake, so it is unset here unless
++        # given on the command line; its default is 5). Other FPPOW (e.g. FP16) keep QBridge's built-in
++        # eigensolver and loops: qbridge.cpp only uses CBLAS/LAPACK for FPPOW 5 or 6.
++        if (DEFINED FPPOW)
++            set (QRACK_BLAS_FPPOW ${FPPOW})
++        else (DEFINED FPPOW)
++            set (QRACK_BLAS_FPPOW 5)
++        endif (DEFINED FPPOW)
++        if (QRACK_BLAS_FPPOW EQUAL 5)
++            set (QRACK_HEEVD cheevd_)
++        elseif (QRACK_BLAS_FPPOW EQUAL 6)
++            set (QRACK_HEEVD zheevd_)
++        else ()
++            set (QRACK_HEEVD "")
++            message ("CBLAS/LAPACK (for QBridge) are unused at FPPOW=${QRACK_BLAS_FPPOW} (built-in loops and eigensolver)")
++        endif ()
++        if (QRACK_HEEVD)
++            include (CheckFunctionExists)
++            set (CMAKE_REQUIRED_LIBRARIES ${BLAS_LIBRARIES})
++            check_function_exists (${QRACK_HEEVD} QRACK_BLAS_HAS_HEEVD_${QRACK_BLAS_FPPOW})
++            unset (CMAKE_REQUIRED_LIBRARIES)
++            if (QRACK_BLAS_HAS_HEEVD_${QRACK_BLAS_FPPOW})
+                 target_compile_definitions (qrack PUBLIC QRACK_ENABLE_LAPACK=1)
+-                message ("LAPACK (for QBridge) is: ON (${LAPACK_LIBRARIES})")
+-            else (LAPACK_FOUND)
+-                message ("LAPACK (for QBridge) is: OFF (built-in eigensolver)")
+-            endif (LAPACK_FOUND)
+-        endif (QRACK_BLAS_HAS_ZHEEVD)
++                message ("LAPACK (for QBridge) is: ON (${QRACK_HEEVD} from the BLAS library)")
++            else (QRACK_BLAS_HAS_HEEVD_${QRACK_BLAS_FPPOW})
++                find_package (LAPACK)
++                if (LAPACK_FOUND)
++                    target_link_libraries (qrack PUBLIC ${LAPACK_LIBRARIES})
++                    target_compile_definitions (qrack PUBLIC QRACK_ENABLE_LAPACK=1)
++                    message ("LAPACK (for QBridge) is: ON (${LAPACK_LIBRARIES})")
++                else (LAPACK_FOUND)
++                    message ("LAPACK (for QBridge) is: OFF (built-in eigensolver)")
++                endif (LAPACK_FOUND)
++            endif (QRACK_BLAS_HAS_HEEVD_${QRACK_BLAS_FPPOW})
++        endif (QRACK_HEEVD)
+     else (BLAS_FOUND AND CBLAS_INCLUDE_DIR)
+         set (ENABLE_BLAS OFF)
+         message (WARNING "ENABLE_BLAS requested, but no BLAS library and cblas.h were found; QBridge falls back to its built-in loops.")

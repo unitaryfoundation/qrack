@@ -38,8 +38,6 @@ struct QBridgeDeviceBlas;
 
 class QBridge : public ParallelFor {
 public:
-    typedef std::complex<double> cmplx_d;
-
     /** A patch ket reshaped as A[l, d, r] (left bond, data, right bond), row-major. */
     struct Tensor {
         size_t l, d, r;
@@ -120,10 +118,10 @@ protected:
     std::vector<bitLenInt> Path(bitLenInt pa, bitLenInt pb) const;
     QInterfacePtr Eng(bitLenInt p);
     Tensor TakeTensor(bitLenInt p);
-    void HostTwoQubit(bitLenInt a, bitLenInt b, const cmplx_d* G);
-    typedef std::vector<std::array<cmplx_d, 4U>> OpList;
+    void HostTwoQubit(bitLenInt a, bitLenInt b, const complex* G);
+    typedef std::vector<std::array<complex, 4U>> OpList;
     /** Operator-Schmidt split G = sum_k A_k (x) B_k (A on qubit a, B on qubit b), K <= 4 nonzero terms. */
-    void OpSchmidt(const cmplx_d* G, OpList& A, OpList& B);
+    void OpSchmidt(const complex* G, OpList& A, OpList& B);
     /**
      * Eager bridged gate between chain neighbours u (left) and u + 1, applied and truncated in one
      * step from the two patches' 2-chi-wide Gram matrices, without growing either tensor by the
@@ -135,8 +133,8 @@ protected:
      * width w: G = A^H A (tall) or A A^H (wide), w x w, double accumulation. gather(b, e, buf, ld)
      * writes items [b, e) to buf: tall, item i at buf[(i - b) * ld + col]; wide, at buf[row * ld + (i - b)].
      */
-    void ChunkedGram(size_t n, size_t w, bool tall, const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather,
-        std::vector<cmplx_d>& G);
+    void ChunkedGram(size_t n, size_t w, bool tall, const std::function<void(size_t, size_t, complex*, size_t)>& gather,
+        std::vector<complex>& G);
     /**
      * Streamed product with a small matrix: tall, out (k x wOut) = in (k x wIn) . mat (wIn x wOut);
      * wide, out (wOut x k) = mat (wOut x wIn) . in (wIn x k). gather as for ChunkedGram; scatter(b, e,
@@ -145,15 +143,15 @@ protected:
     /** True if the CLBlast path is available and worth using for a matrix of `elems` elements. */
     bool DeviceReady(size_t elems);
     /** ChunkedGram on the device; false (G untouched) if the device path is unavailable. Fills the upper triangle. */
-    bool DeviceGram(size_t n, size_t w, bool tall, const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather,
-        std::vector<cmplx_d>& G);
+    bool DeviceGram(size_t n, size_t w, bool tall, const std::function<void(size_t, size_t, complex*, size_t)>& gather,
+        std::vector<complex>& G);
     /** ChunkedProject on the device; false if the device path is unavailable. */
     bool DeviceProject(size_t n, size_t wIn, size_t wOut, bool tall,
-        const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, const std::vector<cmplx_d>& mat,
-        const std::function<void(size_t, size_t, const cmplx_d*, size_t)>& scatter);
+        const std::function<void(size_t, size_t, complex*, size_t)>& gather, const std::vector<complex>& mat,
+        const std::function<void(size_t, size_t, const complex*, size_t)>& scatter);
     void ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
-        const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, const std::vector<cmplx_d>& mat,
-        const std::function<void(size_t, size_t, const cmplx_d*, size_t)>& scatter);
+        const std::function<void(size_t, size_t, complex*, size_t)>& gather, const std::vector<complex>& mat,
+        const std::function<void(size_t, size_t, const complex*, size_t)>& scatter);
     void Controlled(bitLenInt c, bitLenInt t, const complex* mtrx, bool anti);
     void PairGate(bitLenInt a, bitLenInt b, std::function<void(QInterfacePtr, bitLenInt, bitLenInt)> fn);
 
@@ -162,9 +160,9 @@ protected:
     std::vector<std::pair<std::vector<bool>, unsigned>> SampleGroups(unsigned shots);
     /** Position of data qubit i within patch p's engine. */
     bitLenInt DataPos(bitLenInt p, bitLenInt i) const;
-    void TransferStep(std::vector<cmplx_d>& E, size_t W, const Tensor& A, const Tensor& B);
+    void TransferStep(std::vector<complex>& E, size_t W, const Tensor& A, const Tensor& B);
     void StoreTensor(bitLenInt p, const Tensor& t);
-    std::vector<size_t> Select(const std::vector<double>& sv, bool exactOnly);
+    std::vector<size_t> Select(const std::vector<real1>& sv, bool exactOnly);
     void Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine = true);
     void CompressWrap(bool exactOnly);
     void Compress(bool exactOnly, bool toEngine = true);
@@ -172,11 +170,11 @@ protected:
     void MaybeCompress();
 
     // Bond-sized linear algebra (Gram matrices + Hermitian Jacobi eigensolver), no external dependencies.
-    void EighDesc(std::vector<cmplx_d>& g, size_t n, std::vector<double>& lam, std::vector<cmplx_d>& v);
+    void EighDesc(std::vector<complex>& g, size_t n, std::vector<real1>& lam, std::vector<complex>& v);
     void LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols, std::vector<complex>& q,
-        std::vector<cmplx_d>& r, size_t& m);
+        std::vector<complex>& r, size_t& m);
     void GramSvd(
-        const std::vector<complex>& m, size_t rows, size_t cols, std::vector<cmplx_d>& u, std::vector<double>& sv);
+        const std::vector<complex>& m, size_t rows, size_t cols, std::vector<complex>& u, std::vector<real1>& sv);
 
 public:
     /**

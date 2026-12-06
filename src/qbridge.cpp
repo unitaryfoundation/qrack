@@ -9,14 +9,22 @@
 // for details.
 
 #include "qbridge.hpp"
+#include "qrack_types.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <string>
 #include <array>
 #include <cstdlib>
 #include <future>
 #include <numeric>
 
-#if QRACK_ENABLE_BLAS
+// CBLAS and LAPACK are used only in single (FPPOW=5) or double (FPPOW=6) precision, matching real1: the
+// complex routines take untyped pointers, so a precision mismatch would compile and silently compute
+// garbage. Any other FPPOW (e.g. FP16) uses QBridge's built-in loops and eigensolver.
+#if QRACK_ENABLE_BLAS && ((FPPOW == 5) || (FPPOW == 6))
+#define QRACK_QBRIDGE_BLAS 1
 #include <cblas.h>
 #endif
 
@@ -25,17 +33,70 @@
 #include <clblast_c.h>
 #endif
 
-#if QRACK_ENABLE_LAPACK
-// LAPACK's Hermitian divide-and-conquer eigensolver (Fortran symbol; trailing hidden string lengths).
-extern "C" void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda,
-    double* w, std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork,
-    const int* liwork, int* info, size_t jobzLen, size_t uploLen);
+#if QRACK_ENABLE_LAPACK && ((FPPOW == 5) || (FPPOW == 6))
+#define QRACK_QBRIDGE_LAPACK 1
+// LAPACK's Hermitian divide-and-conquer eigensolvers (Fortran symbols; trailing hidden string lengths).
+extern "C" {
+void cheevd_(const char* jobz, const char* uplo, const int* n, std::complex<float>* a, const int* lda, float* w,
+    std::complex<float>* work, const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork,
+    int* info, size_t jobzLen, size_t uploLen);
+void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda, double* w,
+    std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork,
+    int* info, size_t jobzLen, size_t uploLen);
+}
 #endif
 
 namespace Qrack {
 
+#if QRACK_QBRIDGE_BLAS
+// Precision-matched CBLAS calls (row-major), resolved by overload on real1: c* for float, z* for double.
+static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<float>* A, int lda,
+    const std::complex<float>* B, int ldb, std::complex<float>* C, int ldc)
+{
+    const std::complex<float> one(1.0f, 0.0f), zero(0.0f, 0.0f);
+    cblas_cgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
+}
+static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const std::complex<double>* A, int lda,
+    const std::complex<double>* B, int ldb, std::complex<double>* C, int ldc)
+{
+    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
+    cblas_zgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
+}
+// C (upper) += op(A)^H-style rank-k update: C += A^H A (t = CblasConjTrans) or A A^H (t = CblasNoTrans).
+static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<float>* A, int lda,
+    std::complex<float>* C, int ldc)
+{
+    cblas_cherk(CblasRowMajor, CblasUpper, t, n, k, 1.0f, A, lda, 1.0f, C, ldc);
+}
+static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<double>* A, int lda,
+    std::complex<double>* C, int ldc)
+{
+    cblas_zherk(CblasRowMajor, CblasUpper, t, n, k, 1.0, A, lda, 1.0, C, ldc);
+}
+#endif
+
+#if QRACK_QBRIDGE_LAPACK
+// Precision-matched Hermitian eigensolver: cheevd for float, zheevd for double.
+static inline void qbridgeHeevd(const int* n, std::complex<float>* a, float* w, std::complex<float>* work,
+    const int* lwork, float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
+{
+    cheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
+}
+static inline void qbridgeHeevd(const int* n, std::complex<double>* a, double* w, std::complex<double>* work,
+    const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork, int* info)
+{
+    zheevd_("V", "U", n, a, n, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1U, 1U);
+}
+#endif
+
 // Relative singular-value floor treated as exactly zero (patch kets are single precision by default).
-static const double QBRIDGE_TOL = 1e-6;
+// Zero floors for the bond linear algebra, sized to real1's precision. Eigenvalues of a Gram matrix
+// formed and diagonalized in real1 are resolved only to about (dimension x epsilon) of the largest, and
+// singular values to the square root of that; keeping modes below that divides by rounding noise. Never
+// tighter than the double-precision floors (1e-12 on eigenvalues, 1e-6 on singular values).
+// (FP_NORM_EPSILON is epsilon / 4 for every real1, FP16 included.)
+static const real1 QBRIDGE_EIG_TOL = (real1)std::max(1e-12, 256.0 * (double)FP_NORM_EPSILON);
+static const real1 QBRIDGE_TOL = (real1)std::sqrt((double)QBRIDGE_EIG_TOL);
 
 static bitLenInt bondBits(size_t dim)
 {
@@ -49,7 +110,7 @@ static bitLenInt bondBits(size_t dim)
 // --- vectorizable kernels on interleaved (re, im) arrays ----------------------------------------
 
 // y[0..n) += c * b[0..n)
-static inline void cAxpy(complex* y, const complex* b, size_t n, const std::complex<double>& c)
+static inline void cAxpy(complex* y, const complex* b, size_t n, const std::complex<real1>& c)
 {
     const real1_f cr = (real1_f)c.real(), ci = (real1_f)c.imag();
     real1* Y = reinterpret_cast<real1*>(y);
@@ -61,42 +122,40 @@ static inline void cAxpy(complex* y, const complex* b, size_t n, const std::comp
     }
 }
 
-// sum_x a[x] conj(b[x]), accumulated in double
-static inline std::complex<double> cDotc(const complex* a, const complex* b, size_t n)
+// sum_x a[x] conj(b[x]), accumulated in real1
+static inline std::complex<real1> cDotc(const complex* a, const complex* b, size_t n)
 {
     const real1* A = reinterpret_cast<const real1*>(a);
     const real1* B = reinterpret_cast<const real1*>(b);
-    double sr = 0.0, si = 0.0;
+    real1 sr = ZERO_R1, si = ZERO_R1;
     for (size_t k = 0U; k < (n << 1U); k += 2U) {
-        const double ar = (double)A[k], ai = (double)A[k + 1U], br = (double)B[k], bi = (double)B[k + 1U];
+        const real1 ar = (real1)A[k], ai = (real1)A[k + 1U], br = (real1)B[k], bi = (real1)B[k + 1U];
         sr += ar * br + ai * bi;
         si += ai * br - ar * bi;
     }
-    return std::complex<double>(sr, si);
+    return complex(sr, si);
 }
 
-// C (m x n) = op(A) (m x k) . B (k x n), row-major, double complex; op(A) = A (m x k, leading dim lda)
+// C (m x n) = op(A) (m x k) . B (k x n), row-major, real1 complex; op(A) = A (m x k, leading dim lda)
 // or, if conjA, A^H with A stored k x m (leading dim lda). B has leading dim ldb, C leading dim n.
-static void QBridgeMatMul(const std::complex<double>* A, bool conjA, size_t m, size_t k, size_t lda,
-    const std::complex<double>* B, size_t n, size_t ldb, std::complex<double>* C)
+static void QBridgeMatMul(const complex* A, bool conjA, size_t m, size_t k, size_t lda,
+    const complex* B, size_t n, size_t ldb, complex* C)
 {
     if (!m || !n) {
         return;
     }
-#if QRACK_ENABLE_BLAS
-    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
-    cblas_zgemm(CblasRowMajor, conjA ? CblasConjTrans : CblasNoTrans, CblasNoTrans, (int)m, (int)n, (int)k, &one, A,
-        (int)lda, B, (int)ldb, &zero, C, (int)n);
+#if QRACK_QBRIDGE_BLAS
+    qbridgeGemm(conjA ? CblasConjTrans : CblasNoTrans, (int)m, (int)n, (int)k, A, (int)lda, B, (int)ldb, C, (int)n);
 #else
-    std::fill(C, C + m * n, std::complex<double>(0.0, 0.0));
+    std::fill(C, C + m * n, ZERO_CMPLX);
     for (size_t i = 0U; i < m; ++i) {
-        std::complex<double>* ci = C + i * n;
+        complex* ci = C + i * n;
         for (size_t t = 0U; t < k; ++t) {
-            const std::complex<double> a = conjA ? std::conj(A[t * lda + i]) : A[i * lda + t];
-            if (a == std::complex<double>(0.0, 0.0)) {
+            const complex a = conjA ? std::conj(A[t * lda + i]) : A[i * lda + t];
+            if (a == ZERO_CMPLX) {
                 continue;
             }
-            const std::complex<double>* bt = B + t * ldb;
+            const complex* bt = B + t * ldb;
             for (size_t j = 0U; j < n; ++j) {
                 ci[j] += a * bt[j];
             }
@@ -126,7 +185,7 @@ QBridge::QBridge(std::vector<QInterfaceEngine> eng, bitLenInt qBitCount, bitLenI
     , gramLowPrecision(false)
     , wrapTouched(false)
     , deferring(0)
-    , fidelityEstimate(1.0)
+    , fidelityEstimate(ONE_R1)
     , truncations(0U)
     , flushes(0U)
     , peakBonds(0U)
@@ -251,7 +310,7 @@ QBridge::Tensor QBridge::TakeTensor(bitLenInt p)
 }
 
 // Exact two-qubit unitary of a gate as Qrack applies it: G[(ya + 2 yb) * 4 + (xa + 2 xb)].
-static void QBridgeGateMatrix(std::function<void(QInterfacePtr, bitLenInt, bitLenInt)> fn, std::complex<double>* G)
+static void QBridgeGateMatrix(std::function<void(QInterfacePtr, bitLenInt, bitLenInt)> fn, complex* G)
 {
     for (int xin = 0; xin < 4; ++xin) {
         bitCapInt perm = ZERO_BCI;
@@ -266,14 +325,14 @@ static void QBridgeGateMatrix(std::function<void(QInterfacePtr, bitLenInt, bitLe
         complex out[4U];
         e->GetQuantumState(out);
         for (int y = 0; y < 4; ++y) {
-            G[y * 4 + xin] = std::complex<double>(out[y]);
+            G[y * 4 + xin] = out[y];
         }
     }
 }
 
-void QBridge::OpSchmidt(const cmplx_d* G, OpList& Ak, OpList& Bk)
+void QBridge::OpSchmidt(const complex* G, OpList& Ak, OpList& Bk)
 {
-    std::vector<cmplx_d> M(16U), MM(16U, cmplx_d(0.0, 0.0)), U;
+    std::vector<complex> M(16U), MM(16U, ZERO_CMPLX), U;
     for (int ya = 0; ya < 2; ++ya) {
         for (int xa = 0; xa < 2; ++xa) {
             for (int yb = 0; yb < 2; ++yb) {
@@ -290,10 +349,10 @@ void QBridge::OpSchmidt(const cmplx_d* G, OpList& Ak, OpList& Bk)
             }
         }
     }
-    std::vector<double> lam;
+    std::vector<real1> lam;
     EighDesc(MM, 4U, lam, U);
     size_t K = 0U;
-    while ((K < 4U) && (lam[K] > (1e-12 * lam[0U]))) {
+    while ((K < 4U) && (lam[K] > (QBRIDGE_EIG_TOL * lam[0U]))) {
         ++K;
     }
     if (!K) {
@@ -302,20 +361,20 @@ void QBridge::OpSchmidt(const cmplx_d* G, OpList& Ak, OpList& Bk)
     Ak.resize(K);
     Bk.resize(K);
     for (size_t k = 0U; k < K; ++k) {
-        const double s = std::sqrt(lam[k]);
-        const double rs = std::sqrt(s);
+        const real1 s = sqrt(lam[k]);
+        const real1 rs = sqrt(s);
         for (int i = 0; i < 4; ++i) {
             Ak[k][i] = rs * U[i * 4 + k];
-            cmplx_d vh(0.0, 0.0);
+            complex vh = ZERO_CMPLX;
             for (int j = 0; j < 4; ++j) {
                 vh += std::conj(U[j * 4 + k]) * M[j * 4 + i];
             }
-            Bk[k][i] = (s > 0.0) ? (vh * (rs / s)) : cmplx_d(0.0, 0.0);
+            Bk[k][i] = (s > ZERO_R1) ? (vh * (rs / s)) : ZERO_CMPLX;
         }
     }
 }
 
-void QBridge::HostTwoQubit(bitLenInt a, bitLenInt b, const cmplx_d* G)
+void QBridge::HostTwoQubit(bitLenInt a, bitLenInt b, const complex* G)
 {
     // Bridged two-qubit gate without ancillae. Operator-Schmidt decomposition G = sum_k A_k (x) B_k
     // (K <= 4 terms; 2 for controlled gates), applied to the patch tensors on the host: patch a gets
@@ -436,13 +495,13 @@ void QBridge::HostTwoQubit(bitLenInt a, bitLenInt b, const cmplx_d* G)
 
 // --- streamed Gram matrices and projections (CBLAS when built with ENABLE_BLAS) ----------------
 
-// Items per streamed chunk, so a chunk buffer holds about 2^20 complex doubles (16 MiB).
+// Items per streamed chunk, so a chunk buffer holds about 2^20 complex real1s (16 MiB).
 static size_t QBridgeChunk(size_t w) { return std::max<size_t>(1U, ((size_t)1U << 20U) / std::max<size_t>(1U, w)); }
 
-static void QBridgeMirrorUpper(std::vector<std::complex<double>>& G, size_t w)
+static void QBridgeMirrorUpper(std::vector<complex>& G, size_t w)
 {
     for (size_t i = 0U; i < w; ++i) {
-        G[i * w + i] = std::complex<double>(G[i * w + i].real(), 0.0);
+        G[i * w + i] = complex(G[i * w + i].real(), ZERO_R1);
         for (size_t j = 0U; j < i; ++j) {
             G[i * w + j] = std::conj(G[j * w + i]);
         }
@@ -509,11 +568,11 @@ struct QBridgeDeviceBlas {
         cl_command_queue q = queue();
 #if FPPOW == 5
         Check(CLBlastCherk(CLBlastLayoutRowMajor, CLBlastTriangleUpper,
-            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, 1.0f, a(), 0U, lda,
-            accumulate ? 1.0f : 0.0f, c(), 0U, n, &q, nullptr));
+            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, ONE_R1, a(), 0U, lda,
+            accumulate ? ONE_R1 : ZERO_R1, c(), 0U, n, &q, nullptr));
 #else
         Check(CLBlastZherk(CLBlastLayoutRowMajor, CLBlastTriangleUpper,
-            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, 1.0, a(), 0U, lda, accumulate ? 1.0 : 0.0,
+            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, ONE_R1, a(), 0U, lda, accumulate ? ONE_R1 : ZERO_R1,
             c(), 0U, n, &q, nullptr));
 #endif
     }
@@ -523,18 +582,18 @@ struct QBridgeDeviceBlas {
         cl_command_queue q = queue();
 #if FPPOW == 5
         cl_float2 one, zero;
-        one.s[0] = 1.0f;
-        one.s[1] = 0.0f;
-        zero.s[0] = 0.0f;
-        zero.s[1] = 0.0f;
+        one.s[0] = ONE_R1;
+        one.s[1] = ZERO_R1;
+        zero.s[0] = ZERO_R1;
+        zero.s[1] = ZERO_R1;
         Check(CLBlastCgemm(CLBlastLayoutRowMajor, CLBlastTransposeNo, CLBlastTransposeNo, m_, n, k, one, A(), 0U, lda,
             B(), 0U, ldb, zero, c(), 0U, n, &q, nullptr));
 #else
         cl_double2 one, zero;
-        one.s[0] = 1.0;
-        one.s[1] = 0.0;
-        zero.s[0] = 0.0;
-        zero.s[1] = 0.0;
+        one.s[0] = ONE_R1;
+        one.s[1] = ZERO_R1;
+        zero.s[0] = ZERO_R1;
+        zero.s[1] = ZERO_R1;
         Check(CLBlastZgemm(CLBlastLayoutRowMajor, CLBlastTransposeNo, CLBlastTransposeNo, m_, n, k, one, A(), 0U, lda,
             B(), 0U, ldb, zero, c(), 0U, n, &q, nullptr));
 #endif
@@ -578,7 +637,7 @@ bool QBridge::DeviceReady(size_t elems)
 }
 
 bool QBridge::DeviceGram(size_t n, size_t w, bool tall,
-    const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, std::vector<cmplx_d>& G)
+    const std::function<void(size_t, size_t, complex*, size_t)>& gather, std::vector<complex>& G)
 {
 #if QRACK_QBRIDGE_DEVICE
     if (!DeviceReady(n * w)) {
@@ -591,7 +650,7 @@ bool QBridge::DeviceGram(size_t n, size_t w, bool tall,
     D.Reserve(D.c, D.cCap, w * w);
     D.stageIn.resize(chunk * w);
     D.stageOut.resize(w * w);
-    std::vector<cmplx_d> buf(chunk * w);
+    std::vector<complex> buf(chunk * w);
     D.Zero(D.c, w * w);
     for (size_t b = 0U; b < n; b += chunk) {
         const size_t e = std::min(n, b + chunk), k = e - b;
@@ -611,7 +670,7 @@ bool QBridge::DeviceGram(size_t n, size_t w, bool tall,
     D.queue.enqueueReadBuffer(D.c, CL_TRUE, 0U, w * w * sizeof(devc), D.stageOut.data());
     for (size_t i = 0U; i < w; ++i) {
         for (size_t j = i; j < w; ++j) {
-            G[i * w + j] = cmplx_d(D.stageOut[i * w + j]);
+            G[i * w + j] = complex(D.stageOut[i * w + j]);
         }
     }
     gramLowPrecision = (sizeof(real1) < sizeof(double));
@@ -622,8 +681,8 @@ bool QBridge::DeviceGram(size_t n, size_t w, bool tall,
 }
 
 bool QBridge::DeviceProject(size_t n, size_t wIn, size_t wOut, bool tall,
-    const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, const std::vector<cmplx_d>& mat,
-    const std::function<void(size_t, size_t, const cmplx_d*, size_t)>& scatter)
+    const std::function<void(size_t, size_t, complex*, size_t)>& gather, const std::vector<complex>& mat,
+    const std::function<void(size_t, size_t, const complex*, size_t)>& scatter)
 {
 #if QRACK_QBRIDGE_DEVICE
     if (!DeviceReady(n * std::max(wIn, wOut))) {
@@ -641,7 +700,7 @@ bool QBridge::DeviceProject(size_t n, size_t wIn, size_t wOut, bool tall,
         D.stageIn[i] = devc((real1)mat[i].real(), (real1)mat[i].imag());
     }
     D.queue.enqueueWriteBuffer(D.m, CL_TRUE, 0U, wIn * wOut * sizeof(devc), D.stageIn.data());
-    std::vector<cmplx_d> in(chunk * wIn), out(chunk * wOut);
+    std::vector<complex> in(chunk * wIn), out(chunk * wOut);
     for (size_t b = 0U; b < n; b += chunk) {
         const size_t e = std::min(n, b + chunk), k = e - b;
         const size_t ldIn = tall ? wIn : k, ldOut = tall ? wOut : k;
@@ -663,7 +722,7 @@ bool QBridge::DeviceProject(size_t n, size_t wIn, size_t wOut, bool tall,
         D.queue.enqueueReadBuffer(D.c, CL_TRUE, 0U, k * wOut * sizeof(devc), D.stageOut.data());
         ParRange(k * wOut, 4096U, [&](size_t b2, size_t e2, unsigned th) {
             for (size_t i = b2; i < e2; ++i) {
-                out[i] = cmplx_d(D.stageOut[i]);
+                out[i] = complex(D.stageOut[i]);
             }
         });
         ParRange(k, 256U, [&](size_t b2, size_t e2, unsigned th) {
@@ -677,51 +736,45 @@ bool QBridge::DeviceProject(size_t n, size_t wIn, size_t wOut, bool tall,
 }
 
 void QBridge::ChunkedGram(size_t n, size_t w, bool tall,
-    const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, std::vector<cmplx_d>& G)
+    const std::function<void(size_t, size_t, complex*, size_t)>& gather, std::vector<complex>& G)
 {
-    G.assign(w * w, cmplx_d(0.0, 0.0));
+    G.assign(w * w, ZERO_CMPLX);
     if (DeviceGram(n, w, tall, gather, G)) {
         QBridgeMirrorUpper(G, w);
         return;
     }
     const size_t chunk = std::max<size_t>(1U, std::min(n, QBridgeChunk(w)));
-#if QRACK_ENABLE_BLAS
+#if QRACK_QBRIDGE_BLAS
     // Sequential chunks; the BLAS library threads each HERK, and the gather is split across threads.
-    std::vector<cmplx_d> buf(chunk * w);
+    std::vector<complex> buf(chunk * w);
     for (size_t b = 0U; b < n; b += chunk) {
         const size_t e = std::min(n, b + chunk), k = e - b;
         const size_t ld = tall ? w : k;
         ParRange(k, 256U, [&](size_t b2, size_t e2, unsigned th) {
             gather(b + b2, b + e2, buf.data() + (tall ? (b2 * ld) : b2), ld);
         });
-        if (tall) {
-            cblas_zherk(CblasRowMajor, CblasUpper, CblasConjTrans, (int)w, (int)k, 1.0, buf.data(), (int)ld, 1.0,
-                G.data(), (int)w);
-        } else {
-            cblas_zherk(CblasRowMajor, CblasUpper, CblasNoTrans, (int)w, (int)k, 1.0, buf.data(), (int)ld, 1.0,
-                G.data(), (int)w);
-        }
+        qbridgeHerk(tall ? CblasConjTrans : CblasNoTrans, (int)w, (int)k, buf.data(), (int)ld, G.data(), (int)w);
     }
 #else
     // One contiguous item range per thread, streamed in chunks, with a partial (upper) Gram per thread.
     const unsigned nc = GetConcurrencyLevel();
-    std::vector<std::vector<cmplx_d>> part(nc);
+    std::vector<std::vector<complex>> part(nc);
     ParRange(n, 64U, [&](size_t b0, size_t e0, unsigned th) {
-        std::vector<cmplx_d>& g = part[th];
-        g.assign(w * w, cmplx_d(0.0, 0.0));
-        std::vector<cmplx_d> buf(std::min(chunk, e0 - b0) * w);
+        std::vector<complex>& g = part[th];
+        g.assign(w * w, ZERO_CMPLX);
+        std::vector<complex> buf(std::min(chunk, e0 - b0) * w);
         for (size_t b = b0; b < e0; b += chunk) {
             const size_t e = std::min(e0, b + chunk), k = e - b;
             if (tall) {
                 gather(b, e, buf.data(), w);
                 for (size_t x = 0U; x < k; ++x) {
-                    const cmplx_d* row = &buf[x * w];
+                    const complex* row = &buf[x * w];
                     for (size_t i = 0U; i < w; ++i) {
-                        const cmplx_d ci = std::conj(row[i]);
-                        if (ci == cmplx_d(0.0, 0.0)) {
+                        const complex ci = std::conj(row[i]);
+                        if (ci == ZERO_CMPLX) {
                             continue;
                         }
-                        cmplx_d* gi = &g[i * w];
+                        complex* gi = &g[i * w];
                         for (size_t j = i; j < w; ++j) {
                             gi[j] += ci * row[j];
                         }
@@ -730,10 +783,10 @@ void QBridge::ChunkedGram(size_t n, size_t w, bool tall,
             } else {
                 gather(b, e, buf.data(), k);
                 for (size_t i = 0U; i < w; ++i) {
-                    const cmplx_d* ri = &buf[i * k];
+                    const complex* ri = &buf[i * k];
                     for (size_t j = i; j < w; ++j) {
-                        const cmplx_d* rj = &buf[j * k];
-                        cmplx_d acc(0.0, 0.0);
+                        const complex* rj = &buf[j * k];
+                        complex acc = ZERO_CMPLX;
                         for (size_t c = 0U; c < k; ++c) {
                             acc += ri[c] * std::conj(rj[c]);
                         }
@@ -756,16 +809,15 @@ void QBridge::ChunkedGram(size_t n, size_t w, bool tall,
 }
 
 void QBridge::ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
-    const std::function<void(size_t, size_t, cmplx_d*, size_t)>& gather, const std::vector<cmplx_d>& mat,
-    const std::function<void(size_t, size_t, const cmplx_d*, size_t)>& scatter)
+    const std::function<void(size_t, size_t, complex*, size_t)>& gather, const std::vector<complex>& mat,
+    const std::function<void(size_t, size_t, const complex*, size_t)>& scatter)
 {
     if (DeviceProject(n, wIn, wOut, tall, gather, mat, scatter)) {
         return;
     }
     const size_t chunk = std::max<size_t>(1U, std::min(n, QBridgeChunk(std::max(wIn, wOut))));
-#if QRACK_ENABLE_BLAS
-    std::vector<cmplx_d> in(chunk * wIn), out(chunk * wOut);
-    const cmplx_d one(1.0, 0.0), zero(0.0, 0.0);
+#if QRACK_QBRIDGE_BLAS
+    std::vector<complex> in(chunk * wIn), out(chunk * wOut);
     for (size_t b = 0U; b < n; b += chunk) {
         const size_t e = std::min(n, b + chunk), k = e - b;
         const size_t ldIn = tall ? wIn : k, ldOut = tall ? wOut : k;
@@ -773,11 +825,11 @@ void QBridge::ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
             gather(b + b2, b + e2, in.data() + (tall ? (b2 * ldIn) : b2), ldIn);
         });
         if (tall) {
-            cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)k, (int)wOut, (int)wIn, &one, in.data(),
-                (int)ldIn, mat.data(), (int)wOut, &zero, out.data(), (int)ldOut);
+            qbridgeGemm(CblasNoTrans, (int)k, (int)wOut, (int)wIn, in.data(), (int)ldIn, mat.data(), (int)wOut,
+                out.data(), (int)ldOut);
         } else {
-            cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)wOut, (int)k, (int)wIn, &one, mat.data(),
-                (int)wIn, in.data(), (int)ldIn, &zero, out.data(), (int)ldOut);
+            qbridgeGemm(CblasNoTrans, (int)wOut, (int)k, (int)wIn, mat.data(), (int)wIn, in.data(), (int)ldIn,
+                out.data(), (int)ldOut);
         }
         ParRange(k, 256U, [&](size_t b2, size_t e2, unsigned th) {
             scatter(b + b2, b + e2, out.data() + (tall ? (b2 * ldOut) : b2), ldOut);
@@ -786,21 +838,21 @@ void QBridge::ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
 #else
     ParRange(n, 64U, [&](size_t b0, size_t e0, unsigned th) {
         const size_t c0 = std::min(chunk, e0 - b0);
-        std::vector<cmplx_d> in(c0 * wIn), out(c0 * wOut);
+        std::vector<complex> in(c0 * wIn), out(c0 * wOut);
         for (size_t b = b0; b < e0; b += chunk) {
             const size_t e = std::min(e0, b + chunk), k = e - b;
-            std::fill(out.begin(), out.begin() + k * wOut, cmplx_d(0.0, 0.0));
+            std::fill(out.begin(), out.begin() + k * wOut, ZERO_CMPLX);
             if (tall) {
                 gather(b, e, in.data(), wIn);
                 for (size_t x = 0U; x < k; ++x) {
-                    const cmplx_d* ri = &in[x * wIn];
-                    cmplx_d* ro = &out[x * wOut];
+                    const complex* ri = &in[x * wIn];
+                    complex* ro = &out[x * wOut];
                     for (size_t i = 0U; i < wIn; ++i) {
-                        const cmplx_d v = ri[i];
-                        if (v == cmplx_d(0.0, 0.0)) {
+                        const complex v = ri[i];
+                        if (v == ZERO_CMPLX) {
                             continue;
                         }
-                        const cmplx_d* mi = &mat[i * wOut];
+                        const complex* mi = &mat[i * wOut];
                         for (size_t o = 0U; o < wOut; ++o) {
                             ro[o] += v * mi[o];
                         }
@@ -810,13 +862,13 @@ void QBridge::ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
             } else {
                 gather(b, e, in.data(), k);
                 for (size_t o = 0U; o < wOut; ++o) {
-                    cmplx_d* ro = &out[o * k];
+                    complex* ro = &out[o * k];
                     for (size_t i = 0U; i < wIn; ++i) {
-                        const cmplx_d m = mat[o * wIn + i];
-                        if (m == cmplx_d(0.0, 0.0)) {
+                        const complex m = mat[o * wIn + i];
+                        if (m == ZERO_CMPLX) {
                             continue;
                         }
-                        const cmplx_d* ri = &in[i * k];
+                        const complex* ri = &in[i * k];
                         for (size_t c = 0U; c < k; ++c) {
                             ro[c] += m * ri[c];
                         }
@@ -860,33 +912,33 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
 
     // Left: tall matrix, rows (l, rest), columns (x, b).
     const size_t nU = L * hu;
-    auto gatherU = [&](size_t b, size_t e, cmplx_d* buf, size_t ld) {
+    auto gatherU = [&](size_t b, size_t e, complex* buf, size_t ld) {
         for (size_t row = b; row < e; ++row) {
             const size_t l = row / hu, rest = row % hu;
-            cmplx_d* o = buf + (row - b) * ld;
+            complex* o = buf + (row - b) * ld;
             for (size_t x = 0U; x < 2U; ++x) {
                 const complex* src = &TU.a[(l * Du + dU(rest, x)) * chi];
                 for (size_t j = 0U; j < chi; ++j) {
-                    o[x * chi + j] = cmplx_d(src[j]);
+                    o[x * chi + j] = complex(src[j]);
                 }
             }
         }
     };
     // Right: wide matrix, rows (y, b), columns (rest, r).
     const size_t nV = hv * R;
-    auto gatherV = [&](size_t b, size_t e, cmplx_d* buf, size_t ld) {
+    auto gatherV = [&](size_t b, size_t e, complex* buf, size_t ld) {
         for (size_t col = b; col < e; ++col) {
             const size_t rest = col / R, r = col % R;
             for (size_t y = 0U; y < 2U; ++y) {
                 const size_t d = dV(rest, y);
                 for (size_t j = 0U; j < chi; ++j) {
-                    buf[(y * chi + j) * ld + (col - b)] = cmplx_d(TV.a[(j * Dv + d) * R + r]);
+                    buf[(y * chi + j) * ld + (col - b)] = complex(TV.a[(j * Dv + d) * R + r]);
                 }
             }
         }
     };
 
-    std::vector<cmplx_d> N, M;
+    std::vector<complex> N, M;
     gramLowPrecision = false;
     ChunkedGram(nU, w, true, gatherU, N); // N[(x1, b), (x2, b')] = sum conj(T_u[., x1, b]) T_u[., x2, b']
     ChunkedGram(nV, w, false, gatherV, M); // M[(y1, b), (y2, b')] = sum T_v[b, y1, .] conj(T_v[b', y2, .])
@@ -894,10 +946,10 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     // Gram matrices of X and Y, K chi x K chi.
     const size_t KU = opU.size(), KV = opV.size();
     const size_t KCu = KU * chi, KCv = KV * chi;
-    std::vector<cmplx_d> GX(KCu * KCu), GY(KCv * KCv);
+    std::vector<complex> GX(KCu * KCu), GY(KCv * KCv);
     for (size_t k = 0U; k < KU; ++k) {
         for (size_t k2 = 0U; k2 < KU; ++k2) {
-            cmplx_d c[2][2];
+            complex c[2][2];
             for (int x1 = 0; x1 < 2; ++x1) {
                 for (int x2 = 0; x2 < 2; ++x2) {
                     c[x1][x2] = std::conj(opU[k][x1]) * opU[k2][x2] + std::conj(opU[k][2 + x1]) * opU[k2][2 + x2];
@@ -905,7 +957,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
             }
             for (size_t b = 0U; b < chi; ++b) {
                 for (size_t b2 = 0U; b2 < chi; ++b2) {
-                    cmplx_d acc(0.0, 0.0);
+                    complex acc = ZERO_CMPLX;
                     for (int x1 = 0; x1 < 2; ++x1) {
                         for (int x2 = 0; x2 < 2; ++x2) {
                             acc += c[x1][x2] * N[(x1 * chi + b) * w + x2 * chi + b2];
@@ -918,7 +970,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     }
     for (size_t k = 0U; k < KV; ++k) {
         for (size_t k2 = 0U; k2 < KV; ++k2) {
-            cmplx_d c[2][2];
+            complex c[2][2];
             for (int y1 = 0; y1 < 2; ++y1) {
                 for (int y2 = 0; y2 < 2; ++y2) {
                     c[y1][y2] = opV[k][y1] * std::conj(opV[k2][y2]) + opV[k][2 + y1] * std::conj(opV[k2][2 + y2]);
@@ -926,7 +978,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
             }
             for (size_t b = 0U; b < chi; ++b) {
                 for (size_t b2 = 0U; b2 < chi; ++b2) {
-                    cmplx_d acc(0.0, 0.0);
+                    complex acc = ZERO_CMPLX;
                     for (int y1 = 0; y1 < 2; ++y1) {
                         for (int y2 = 0; y2 < 2; ++y2) {
                             acc += c[y1][y2] * M[(y1 * chi + b) * w + y2 * chi + b2];
@@ -941,15 +993,15 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     M.clear();
 
     // X = Q_X R_X with R_X = sX VX^H (mX x KCu); Y = P_Y Q_Y with P_Y = VY sY (KCv x mY).
-    std::vector<double> lamX, lamY;
-    std::vector<cmplx_d> VX, VY;
+    std::vector<real1> lamX, lamY;
+    std::vector<complex> VX, VY;
     EighDesc(GX, KCu, lamX, VX);
     EighDesc(GY, KCv, lamY, VY);
     // A Gram accumulated in single precision on the device resolves eigenvalues only to about
     // 1e-7 of the largest; drop modes below 1e-6 there (singular values below 1e-3 relative) rather
     // than amplify rounding noise through 1 / sqrt(lambda).
-    const double lamTol = gramLowPrecision ? 1e-6 : (QBRIDGE_TOL * QBRIDGE_TOL);
-    auto rankOf = [lamTol](const std::vector<double>& lam) {
+    const real1 lamTol = gramLowPrecision ? (real1)std::max(1e-6, (double)QBRIDGE_EIG_TOL) : QBRIDGE_EIG_TOL;
+    auto rankOf = [lamTol](const std::vector<real1>& lam) {
         size_t m = 1U;
         while ((m < lam.size()) && (lam[m] > (lamTol * lam[0U]))) {
             ++m;
@@ -957,12 +1009,12 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
         return m;
     };
     const size_t mX = rankOf(lamX), mY = rankOf(lamY);
-    std::vector<double> sX(mX), sY(mY);
+    std::vector<real1> sX(mX), sY(mY);
     for (size_t i = 0U; i < mX; ++i) {
-        sX[i] = (lamX[i] > 0.0) ? std::sqrt(lamX[i]) : 1.0;
+        sX[i] = (lamX[i] > ZERO_R1) ? std::sqrt(lamX[i]) : ONE_R1;
     }
     for (size_t i = 0U; i < mY; ++i) {
-        sY[i] = (lamY[i] > 0.0) ? std::sqrt(lamY[i]) : 1.0;
+        sY[i] = (lamY[i] > ZERO_R1) ? std::sqrt(lamY[i]) : ONE_R1;
     }
     // Core C = R_X P_Y (mX x mY): C[i][j] = sX[i] sY[j] sum_t conj(VX[t][i]) VY[t][j], summed over the
     // shared (k, b) index t (the operator-Schmidt index k pairs A_k with B_k, so KU == KV).
@@ -971,7 +1023,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     }
     const size_t KC = KCu;
     // C = sX (VX[:, :mX])^H VY[:, :mY] sY
-    std::vector<cmplx_d> C(mX * mY);
+    std::vector<complex> C(mX * mY);
     QBridgeMatMul(VX.data(), true, mX, KC, KC, VY.data(), mY, KC, C.data());
     for (size_t i = 0U; i < mX; ++i) {
         for (size_t j = 0U; j < mY; ++j) {
@@ -979,7 +1031,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
         }
     }
     // SVD of the core through C C^H.
-    std::vector<cmplx_d> Ct(mY * mX), CC(mX * mX), UC;
+    std::vector<complex> Ct(mY * mX), CC(mX * mX), UC;
     for (size_t i = 0U; i < mX; ++i) {
         for (size_t j = 0U; j < mY; ++j) {
             Ct[j * mX + i] = std::conj(C[i * mY + j]);
@@ -987,22 +1039,22 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     }
     QBridgeMatMul(C.data(), false, mX, mY, mY, Ct.data(), mX, mX, CC.data());
     for (size_t i = 0U; i < mX; ++i) {
-        CC[i * mX + i] = cmplx_d(CC[i * mX + i].real(), 0.0);
+        CC[i * mX + i] = complex(CC[i * mX + i].real(), ZERO_R1);
         for (size_t j = 0U; j < i; ++j) {
             CC[i * mX + j] = std::conj(CC[j * mX + i]);
         }
     }
-    std::vector<double> lamC;
+    std::vector<real1> lamC;
     EighDesc(CC, mX, lamC, UC);
-    std::vector<double> sv(mX);
+    std::vector<real1> sv(mX);
     size_t live = 0U;
     // After a single-precision device Gram, Schmidt values below sqrt(lamTol) of the largest are at the
     // rounding floor: zero them, so Select() neither keeps nor counts them (same floor as rankOf).
-    const double svFloor = gramLowPrecision ? std::sqrt(lamTol) : QBRIDGE_TOL;
+    const real1 svFloor = gramLowPrecision ? sqrt(lamTol) : QBRIDGE_TOL;
     for (size_t k = 0U; k < mX; ++k) {
-        sv[k] = (lamC[k] > 0.0) ? std::sqrt(lamC[k]) : 0.0;
+        sv[k] = (lamC[k] > ZERO_R1) ? sqrt(lamC[k]) : ZERO_R1;
         if (gramLowPrecision && (sv[k] < (svFloor * sv[0U]))) {
-            sv[k] = 0.0;
+            sv[k] = ZERO_R1;
         }
         if (sv[k] > (QBRIDGE_TOL * sv[0U])) {
             ++live;
@@ -1015,7 +1067,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     // New left tensor: X Zc, Zc = VX sX^-1 UC[:, idx] S (KC x kk); folded with A_k into Zb (2chi x 2kk):
     // Zb[(x', b), (x, c)] = sum_k A_k[x][x'] Zc[(k, b)][c].
     // Ucs = UC[:, idx] (mX x kk); Zc = (VX[:, :mX] / sX) Ucs S
-    std::vector<cmplx_d> Ucs(mX * kk), VXs(KC * mX), Zc(KC * kk);
+    std::vector<complex> Ucs(mX * kk), VXs(KC * mX), Zc(KC * kk);
     for (size_t i = 0U; i < mX; ++i) {
         for (size_t c = 0U; c < kk; ++c) {
             Ucs[i * kk + c] = UC[i * mX + idx[c]];
@@ -1033,12 +1085,12 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
         }
     }
     const size_t w2 = kk << 1U;
-    std::vector<cmplx_d> Zb(w * w2, cmplx_d(0.0, 0.0));
+    std::vector<complex> Zb(w * w2, ZERO_CMPLX);
     for (size_t k = 0U; k < KU; ++k) {
         for (int x = 0; x < 2; ++x) {
             for (int xp = 0; xp < 2; ++xp) {
-                const cmplx_d a = opU[k][x * 2 + xp];
-                if (a == cmplx_d(0.0, 0.0)) {
+                const complex a = opU[k][x * 2 + xp];
+                if (a == ZERO_CMPLX) {
                     continue;
                 }
                 for (size_t b = 0U; b < chi; ++b) {
@@ -1051,7 +1103,7 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     }
     // New right tensor: Wc Y, Wc = Vh sY^-1 VY^H (kk x KC), Vh = S^-1 UC[:, idx]^H C; folded with B_k into
     // Wb (2kk x 2chi): Wb[(y, c), (y', b)] = sum_k B_k[y][y'] Wc[c][(k, b)].
-    std::vector<cmplx_d> Vh(kk * mY), VYt(mY * KC), Wc(kk * KC);
+    std::vector<complex> Vh(kk * mY), VYt(mY * KC), Wc(kk * KC);
     QBridgeMatMul(Ucs.data(), true, kk, mX, kk, C.data(), mY, mY, Vh.data());
     for (size_t c = 0U; c < kk; ++c) {
         for (size_t j = 0U; j < mY; ++j) {
@@ -1064,12 +1116,12 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
         }
     }
     QBridgeMatMul(Vh.data(), false, kk, mY, mY, VYt.data(), KC, KC, Wc.data());
-    std::vector<cmplx_d> Wb(w2 * w, cmplx_d(0.0, 0.0));
+    std::vector<complex> Wb(w2 * w, ZERO_CMPLX);
     for (size_t k = 0U; k < KV; ++k) {
         for (int y = 0; y < 2; ++y) {
             for (int yp = 0; yp < 2; ++yp) {
-                const cmplx_d bk = opV[k][y * 2 + yp];
-                if (bk == cmplx_d(0.0, 0.0)) {
+                const complex bk = opV[k][y * 2 + yp];
+                if (bk == ZERO_CMPLX) {
                     continue;
                 }
                 for (size_t c = 0U; c < kk; ++c) {
@@ -1083,10 +1135,10 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
 
     // Stream both patches once through their 2chi x 2kk maps.
     Tensor NU(L, Du, kk), NV(kk, Dv, R);
-    auto scatterU = [&](size_t b, size_t e, const cmplx_d* buf, size_t ld) {
+    auto scatterU = [&](size_t b, size_t e, const complex* buf, size_t ld) {
         for (size_t row = b; row < e; ++row) {
             const size_t l = row / hu, rest = row % hu;
-            const cmplx_d* o = buf + (row - b) * ld;
+            const complex* o = buf + (row - b) * ld;
             for (size_t x = 0U; x < 2U; ++x) {
                 complex* dst = &NU.a[(l * Du + dU(rest, x)) * kk];
                 for (size_t c = 0U; c < kk; ++c) {
@@ -1095,13 +1147,13 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
             }
         }
     };
-    auto scatterV = [&](size_t b, size_t e, const cmplx_d* buf, size_t ld) {
+    auto scatterV = [&](size_t b, size_t e, const complex* buf, size_t ld) {
         for (size_t col = b; col < e; ++col) {
             const size_t rest = col / R, r = col % R;
             for (size_t y = 0U; y < 2U; ++y) {
                 const size_t d = dV(rest, y);
                 for (size_t c = 0U; c < kk; ++c) {
-                    const cmplx_d z = buf[(y * kk + c) * ld + (col - b)];
+                    const complex z = buf[(y * kk + c) * ld + (col - b)];
                     NV.a[(c * Dv + d) * R + r] = complex((real1)z.real(), (real1)z.imag());
                 }
             }
@@ -1132,16 +1184,16 @@ void QBridge::Controlled(bitLenInt c, bitLenInt t, const complex* mtrx, bool ant
     }
     // G = |on><on| (x) U + |off><off| (x) I, qubit a = control, b = target.
     const int on = anti ? 0 : 1;
-    cmplx_d G[16U];
+    complex G[16U];
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
             const int ya = y & 1, yb = y >> 1, xa = x & 1, xb = x >> 1;
-            cmplx_d v(0.0, 0.0);
+            complex v = ZERO_CMPLX;
             if (ya == xa) {
                 if (xa == on) {
-                    v = cmplx_d(mtrx[yb * 2 + xb]);
+                    v = complex(mtrx[yb * 2 + xb]);
                 } else if (yb == xb) {
-                    v = cmplx_d(1.0, 0.0);
+                    v = ONE_CMPLX; // identity on the target when the control is "off"
                 }
             }
             G[y * 4 + x] = v;
@@ -1159,7 +1211,7 @@ void QBridge::PairGate(bitLenInt a, bitLenInt b, std::function<void(QInterfacePt
         fn(Eng(pa), ia, ib);
         return;
     }
-    cmplx_d G[16U];
+    complex G[16U];
     QBridgeGateMatrix(fn, G);
     HostTwoQubit(a, b, G);
 }
@@ -1285,26 +1337,39 @@ void QBridge::FSim(real1_f theta, real1_f phi, bitLenInt a, bitLenInt b)
 
 // --- bond-sized linear algebra -------------------------------------------------
 
-void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& lam, std::vector<cmplx_d>& V)
+void QBridge::EighDesc(std::vector<complex>& A, size_t n, std::vector<real1>& lam, std::vector<complex>& V)
 {
-#if QRACK_ENABLE_LAPACK
+#if QRACK_QBRIDGE_LAPACK
     if (n > 1U) {
         // Row-major A read as column-major is A^T = conj(A): same eigenvalues, conjugated eigenvectors.
         const int N = (int)n;
+        bool finite = true;
+        for (const complex& z : A) {
+            if (!std::isfinite((double)z.real()) || !std::isfinite((double)z.imag())) {
+                finite = false;
+                break;
+            }
+        }
+        if (!finite) {
+            throw std::runtime_error("QBridge::EighDesc: non-finite input matrix (n = " + std::to_string(n) + ")!");
+        }
+        const std::vector<complex> A0 = A; // ?heevd overwrites A; kept for the built-in fallback
         int info = 0, lwork = -1, lrwork = -1, liwork = -1;
-        std::vector<double> w(n);
-        std::complex<double> wq;
-        double rq;
-        int iq;
-        zheevd_("V", "U", &N, A.data(), &N, w.data(), &wq, &lwork, &rq, &lrwork, &iq, &liwork, &info, 1U, 1U);
-        lwork = (int)wq.real();
-        lrwork = (int)rq;
-        liwork = iq;
-        std::vector<std::complex<double>> work(std::max(1, lwork));
-        std::vector<double> rwork(std::max(1, lrwork));
-        std::vector<int> iwork(std::max(1, liwork));
-        zheevd_("V", "U", &N, A.data(), &N, w.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
-            &info, 1U, 1U);
+        std::vector<real1> w(n);
+        complex wq = ZERO_CMPLX;
+        real1 rq = ZERO_R1;
+        int iq = 0;
+        qbridgeHeevd(&N, A.data(), w.data(), &wq, &lwork, &rq, &lrwork, &iq, &liwork, &info);
+        // Never below the documented minimums for JOBZ = 'V' (the query is returned in real1, and some
+        // builds underestimate it): LWORK >= 2N + N^2, LRWORK >= 1 + 5N + 2N^2, LIWORK >= 3 + 5N.
+        lwork = std::max((int)std::ceil((double)wq.real()), 2 * N + N * N);
+        lrwork = std::max((int)std::ceil((double)rq), 1 + 5 * N + 2 * N * N);
+        liwork = std::max(iq, 3 + 5 * N);
+        std::vector<complex> work(lwork);
+        std::vector<real1> rwork(lrwork);
+        std::vector<int> iwork(liwork);
+        info = 0;
+        qbridgeHeevd(&N, A.data(), w.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork, &info);
         if (!info) {
             // Ascending -> descending; Z column c (column-major) -> V column, conjugated.
             lam.resize(n);
@@ -1318,7 +1383,15 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
             }
             return;
         }
-        throw std::runtime_error("QBridge::EighDesc: LAPACK zheevd failed!");
+        // LAPACK failed (info < 0: bad argument; info > 0: no convergence): report once, then use the
+        // built-in eigensolver below on the original matrix.
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::cerr << "QBridge::EighDesc: LAPACK ?heevd returned info = " << info << " (n = " << n
+                      << "); using the built-in eigensolver instead." << std::endl;
+        }
+        A = A0;
     }
 #endif
     // Hermitian eigensolver, as LAPACK does it, without LAPACK:
@@ -1326,35 +1399,35 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
     //   2. a diagonal phase D makes T's off-diagonal real and nonnegative;
     //   3. implicit QL with Wilkinson shifts (tqli) on the real tridiagonal, accumulating Z;
     //   4. eigenvectors V = Q D Z, sorted by descending eigenvalue.
-    V.assign(n * n, cmplx_d(0.0, 0.0));
+    V.assign(n * n, ZERO_CMPLX);
     for (size_t i = 0U; i < n; ++i) {
-        V[i * n + i] = cmplx_d(1.0, 0.0);
+        V[i * n + i] = ONE_CMPLX;
     }
-    std::vector<cmplx_d> v(n), p(n), w(n);
+    std::vector<complex> v(n), p(n), w(n);
     for (size_t k = 0U; (k + 2U) < n; ++k) {
         const size_t m = n - k - 1U; // length of the column below the diagonal
-        double xn = 0.0;
+        real1 xn = ZERO_R1;
         for (size_t i = 0U; i < m; ++i) {
             xn += std::norm(A[(k + 1U + i) * n + k]);
         }
         xn = std::sqrt(xn);
-        if (xn <= 0.0) {
+        if (xn <= ZERO_R1) {
             continue;
         }
-        const cmplx_d x0 = A[(k + 1U) * n + k];
-        const double ax0 = std::abs(x0);
-        const cmplx_d ph = (ax0 > 0.0) ? (x0 / ax0) : cmplx_d(1.0, 0.0);
-        const cmplx_d alpha = -ph * xn;
+        const complex x0 = A[(k + 1U) * n + k];
+        const real1 ax0 = std::abs(x0);
+        const complex ph = (ax0 > ZERO_R1) ? (x0 / ax0) : ONE_CMPLX;
+        const complex alpha = -ph * xn;
         for (size_t i = 0U; i < m; ++i) {
             v[i] = A[(k + 1U + i) * n + k];
         }
         v[0U] -= alpha;
-        double vn = 0.0;
+        real1 vn = ZERO_R1;
         for (size_t i = 0U; i < m; ++i) {
             vn += std::norm(v[i]);
         }
         vn = std::sqrt(vn);
-        if (vn <= 0.0) {
+        if (vn <= ZERO_R1) {
             continue;
         }
         for (size_t i = 0U; i < m; ++i) {
@@ -1362,24 +1435,24 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
         }
         // Trailing block B = A[k+1:, k+1:]:  B <- H B H = B - 2 v w^dag - 2 w v^dag,  w = Bv - (v^dag B v) v
         for (size_t i = 0U; i < m; ++i) {
-            cmplx_d acc(0.0, 0.0);
-            const cmplx_d* row = &A[(k + 1U + i) * n + (k + 1U)];
+            complex acc = ZERO_CMPLX;
+            const complex* row = &A[(k + 1U + i) * n + (k + 1U)];
             for (size_t j = 0U; j < m; ++j) {
                 acc += row[j] * v[j];
             }
             p[i] = acc;
         }
-        cmplx_d sv(0.0, 0.0);
+        complex sv = ZERO_CMPLX;
         for (size_t i = 0U; i < m; ++i) {
             sv += std::conj(v[i]) * p[i];
         }
-        const double s = sv.real();
+        const real1 s = sv.real();
         for (size_t i = 0U; i < m; ++i) {
             w[i] = p[i] - s * v[i];
         }
         for (size_t i = 0U; i < m; ++i) {
-            cmplx_d* row = &A[(k + 1U + i) * n + (k + 1U)];
-            const cmplx_d vi = 2.0 * v[i], wi = 2.0 * w[i];
+            complex* row = &A[(k + 1U + i) * n + (k + 1U)];
+            const complex vi = real1(2) * v[i], wi = real1(2) * w[i];
             for (size_t j = 0U; j < m; ++j) {
                 row[j] -= vi * std::conj(w[j]) + wi * std::conj(v[j]);
             }
@@ -1388,45 +1461,45 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
         A[(k + 1U) * n + k] = alpha;
         A[k * n + (k + 1U)] = std::conj(alpha);
         for (size_t i = 1U; i < m; ++i) {
-            A[(k + 1U + i) * n + k] = A[k * n + (k + 1U + i)] = cmplx_d(0.0, 0.0);
+            A[(k + 1U + i) * n + k] = A[k * n + (k + 1U + i)] = ZERO_CMPLX;
         }
         // Q <- Q H on columns k+1..n-1.
         for (size_t r = 0U; r < n; ++r) {
-            cmplx_d* row = &V[r * n + (k + 1U)];
-            cmplx_d acc(0.0, 0.0);
+            complex* row = &V[r * n + (k + 1U)];
+            complex acc = ZERO_CMPLX;
             for (size_t j = 0U; j < m; ++j) {
                 acc += row[j] * v[j];
             }
-            acc *= 2.0;
+            acc *= real1(2);
             for (size_t j = 0U; j < m; ++j) {
                 row[j] -= acc * std::conj(v[j]);
             }
         }
     }
     // Real tridiagonal via phases: T[i+1][i] = |e_i| after D = diag(d_i), d_{i+1} = d_i e_i / |e_i|.
-    std::vector<double> d(n), e(n, 0.0);
-    std::vector<cmplx_d> ph(n, cmplx_d(1.0, 0.0));
+    std::vector<real1> d(n), e(n, ZERO_R1);
+    std::vector<complex> ph(n, ONE_CMPLX);
     for (size_t i = 0U; i < n; ++i) {
         d[i] = A[i * n + i].real();
     }
     for (size_t i = 0U; (i + 1U) < n; ++i) {
-        const cmplx_d ei = A[(i + 1U) * n + i];
-        const double a = std::abs(ei);
+        const complex ei = A[(i + 1U) * n + i];
+        const real1 a = std::abs(ei);
         e[i] = a;
-        ph[i + 1U] = (a > 0.0) ? (ph[i] * ei / a) : ph[i];
+        ph[i + 1U] = (a > ZERO_R1) ? (ph[i] * ei / a) : ph[i];
     }
     // tqli (Numerical Recipes), e[i] couples i and i+1, e[n-1] = 0; Z accumulates rotations.
-    std::vector<double> Z(n * n, 0.0);
+    std::vector<real1> Z(n * n, ZERO_R1);
     for (size_t i = 0U; i < n; ++i) {
-        Z[i * n + i] = 1.0;
+        Z[i * n + i] = ONE_R1;
     }
     const int N = (int)n;
     for (int l = 0; l < N; ++l) {
         int iter = 0, m;
         do {
             for (m = l; m < (N - 1); ++m) {
-                const double dd = std::abs(d[m]) + std::abs(d[m + 1]);
-                if ((std::abs(e[m]) + dd) == dd) {
+                const real1 dd = abs(d[m]) + abs(d[m + 1]);
+                if ((abs(e[m]) + dd) == dd) {
                     break;
                 }
             }
@@ -1434,24 +1507,24 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
                 if (++iter > 200) {
                     break;
                 }
-                double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-                double r = std::hypot(g, 1.0);
-                g = d[m] - d[l] + e[l] / (g + ((g >= 0.0) ? r : -r));
-                double s = 1.0, c = 1.0, p2 = 0.0;
+                real1 g = (d[l + 1] - d[l]) / (real1(2) * e[l]);
+                real1 r = hypot(g, ONE_R1);
+                g = d[m] - d[l] + e[l] / (g + ((g >= ZERO_R1) ? r : -r));
+                real1 s = ONE_R1, c = ONE_R1, p2 = ZERO_R1;
                 int i;
                 for (i = m - 1; i >= l; --i) {
-                    double f = s * e[i];
-                    const double b = c * e[i];
-                    e[i + 1] = (r = std::hypot(f, g));
-                    if (r == 0.0) {
+                    real1 f = s * e[i];
+                    const real1 b = c * e[i];
+                    e[i + 1] = (r = hypot(f, g));
+                    if (r == ZERO_R1) {
                         d[i + 1] -= p2;
-                        e[m] = 0.0;
+                        e[m] = ZERO_R1;
                         break;
                     }
                     s = f / r;
                     c = g / r;
                     g = d[i + 1] - p2;
-                    r = (d[i] - g) * s + 2.0 * c * b;
+                    r = (d[i] - g) * s + real1(2) * c * b;
                     d[i + 1] = g + (p2 = s * r);
                     g = c * r - b;
                     for (int k = 0; k < N; ++k) {
@@ -1460,12 +1533,12 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
                         Z[k * n + i] = c * Z[k * n + i] - s * f;
                     }
                 }
-                if ((r == 0.0) && (i >= l)) {
+                if ((r == ZERO_R1) && (i >= l)) {
                     continue;
                 }
                 d[l] -= p2;
                 e[l] = g;
-                e[m] = 0.0;
+                e[m] = ZERO_R1;
             }
         } while (m != l);
     }
@@ -1473,16 +1546,16 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
     std::iota(order.begin(), order.end(), 0U);
     std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return d[x] > d[y]; });
     lam.resize(n);
-    std::vector<cmplx_d> W(n * n, cmplx_d(0.0, 0.0));
+    std::vector<complex> W(n * n, ZERO_CMPLX);
     // V_final = Q D Z: (Q D)[r][j] = Q[r][j] ph[j]
     for (size_t r = 0U; r < n; ++r) {
         for (size_t j = 0U; j < n; ++j) {
-            const cmplx_d qd = V[r * n + j] * ph[j];
-            if (qd == cmplx_d(0.0, 0.0)) {
+            const complex qd = V[r * n + j] * ph[j];
+            if (qd == ZERO_CMPLX) {
                 continue;
             }
-            const double* zrow = &Z[j * n];
-            cmplx_d* wrow = &W[r * n];
+            const real1* zrow = &Z[j * n];
+            complex* wrow = &W[r * n];
             for (size_t c = 0U; c < n; ++c) {
                 wrow[c] += qd * zrow[order[c]];
             }
@@ -1495,39 +1568,39 @@ void QBridge::EighDesc(std::vector<cmplx_d>& A, size_t n, std::vector<double>& l
 }
 
 void QBridge::LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols, std::vector<complex>& q,
-    std::vector<cmplx_d>& r, size_t& m)
+    std::vector<complex>& r, size_t& m)
 {
     // a = q r, q with orthonormal columns, through the cols x cols Gram matrix (cols is bond-sized);
     // zero modes are dropped exactly.
     const unsigned nc = GetConcurrencyLevel();
-    std::vector<std::vector<double>> part(nc, std::vector<double>(2U * cols * cols, 0.0));
+    std::vector<std::vector<real1>> part(nc, std::vector<real1>(2U * cols * cols, ZERO_R1));
     ParRange(rows, 64U, [&](size_t b, size_t e, unsigned t) {
-        std::vector<double>& g = part[t];
-        std::vector<double> row(2U * cols);
+        std::vector<real1>& g = part[t];
+        std::vector<real1> row(2U * cols);
         for (size_t x = b; x < e; ++x) {
             const real1* A = reinterpret_cast<const real1*>(&a[x * cols]);
             for (size_t k = 0U; k < (cols << 1U); ++k) {
-                row[k] = (double)A[k];
+                row[k] = (real1)A[k];
             }
             for (size_t i = 0U; i < cols; ++i) {
-                const double ar = row[2U * i], ai = -row[2U * i + 1U]; // conj(a[x][i])
-                if ((ar == 0.0) && (ai == 0.0)) {
+                const real1 ar = row[2U * i], ai = -row[2U * i + 1U]; // conj(a[x][i])
+                if ((ar == ZERO_R1) && (ai == ZERO_R1)) {
                     continue;
                 }
-                double* gi = &g[2U * i * cols];
+                real1* gi = &g[2U * i * cols];
                 for (size_t j = i; j < cols; ++j) {
-                    const double br = row[2U * j], bi = row[2U * j + 1U];
+                    const real1 br = row[2U * j], bi = row[2U * j + 1U];
                     gi[2U * j] += ar * br - ai * bi;
                     gi[2U * j + 1U] += ar * bi + ai * br;
                 }
             }
         }
     });
-    std::vector<cmplx_d> G(cols * cols, cmplx_d(0.0, 0.0));
+    std::vector<complex> G(cols * cols, ZERO_CMPLX);
     for (const auto& g : part) {
         for (size_t i = 0U; i < cols; ++i) {
             for (size_t j = i; j < cols; ++j) {
-                G[i * cols + j] += cmplx_d(g[2U * (i * cols + j)], g[2U * (i * cols + j) + 1U]);
+                G[i * cols + j] += complex(g[2U * (i * cols + j)], g[2U * (i * cols + j) + 1U]);
             }
         }
     }
@@ -1536,38 +1609,38 @@ void QBridge::LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols
             G[i * cols + j] = std::conj(G[j * cols + i]);
         }
     }
-    std::vector<double> lam;
-    std::vector<cmplx_d> V;
+    std::vector<real1> lam;
+    std::vector<complex> V;
     EighDesc(G, cols, lam, V);
     m = 1U;
-    while ((m < cols) && (lam[m] > (QBRIDGE_TOL * QBRIDGE_TOL * lam[0U]))) {
+    while ((m < cols) && (lam[m] > (QBRIDGE_EIG_TOL * lam[0U]))) {
         ++m;
     }
-    std::vector<double> s(m);
+    std::vector<real1> s(m);
     for (size_t k = 0U; k < m; ++k) {
-        s[k] = (lam[k] > 0.0) ? std::sqrt(lam[k]) : 1.0;
+        s[k] = (lam[k] > ZERO_R1) ? std::sqrt(lam[k]) : ONE_R1;
     }
-    // Vs[j][k] = V[j][k] / s[k], as interleaved doubles
-    std::vector<double> Vs(2U * cols * m);
+    // Vs[j][k] = V[j][k] / s[k], as interleaved real1s
+    std::vector<real1> Vs(2U * cols * m);
     for (size_t j = 0U; j < cols; ++j) {
         for (size_t k = 0U; k < m; ++k) {
-            const cmplx_d z = V[j * cols + k] / s[k];
+            const complex z = V[j * cols + k] / s[k];
             Vs[2U * (j * m + k)] = z.real();
             Vs[2U * (j * m + k) + 1U] = z.imag();
         }
     }
     q.assign(rows * m, ZERO_CMPLX);
     ParRange(rows, 64U, [&](size_t b, size_t e, unsigned t) {
-        std::vector<double> acc(2U * m);
+        std::vector<real1> acc(2U * m);
         for (size_t x = b; x < e; ++x) {
-            std::fill(acc.begin(), acc.end(), 0.0);
+            std::fill(acc.begin(), acc.end(), ZERO_R1);
             const real1* A = reinterpret_cast<const real1*>(&a[x * cols]);
             for (size_t j = 0U; j < cols; ++j) {
-                const double ar = (double)A[2U * j], ai = (double)A[2U * j + 1U];
-                if ((ar == 0.0) && (ai == 0.0)) {
+                const real1 ar = (real1)A[2U * j], ai = (real1)A[2U * j + 1U];
+                if ((ar == ZERO_R1) && (ai == ZERO_R1)) {
                     continue;
                 }
-                const double* vj = &Vs[2U * j * m];
+                const real1* vj = &Vs[2U * j * m];
                 for (size_t k = 0U; k < m; ++k) {
                     acc[2U * k] += ar * vj[2U * k] - ai * vj[2U * k + 1U];
                     acc[2U * k + 1U] += ar * vj[2U * k + 1U] + ai * vj[2U * k];
@@ -1578,7 +1651,7 @@ void QBridge::LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols
             }
         }
     });
-    r.assign(m * cols, cmplx_d(0.0, 0.0));
+    r.assign(m * cols, ZERO_CMPLX);
     for (size_t k = 0U; k < m; ++k) {
         for (size_t j = 0U; j < cols; ++j) {
             r[k * cols + j] = s[k] * std::conj(V[j * cols + k]);
@@ -1587,21 +1660,21 @@ void QBridge::LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols
 }
 
 void QBridge::GramSvd(
-    const std::vector<complex>& M, size_t rows, size_t cols, std::vector<cmplx_d>& u, std::vector<double>& sv)
+    const std::vector<complex>& M, size_t rows, size_t cols, std::vector<complex>& u, std::vector<real1>& sv)
 {
     // Left singular vectors and values of a short-wide M (rows bond-sized) through its rows x rows
-    // Gram matrix: contiguous row dot products, double accumulation.
+    // Gram matrix: contiguous row dot products, real1 accumulation.
     const unsigned nc = GetConcurrencyLevel();
-    std::vector<std::vector<cmplx_d>> part(nc, std::vector<cmplx_d>(rows * rows, cmplx_d(0.0, 0.0)));
+    std::vector<std::vector<complex>> part(nc, std::vector<complex>(rows * rows, ZERO_CMPLX));
     ParRange(cols, 4096U, [&](size_t b, size_t e, unsigned t) {
-        std::vector<cmplx_d>& g = part[t];
+        std::vector<complex>& g = part[t];
         for (size_t i = 0U; i < rows; ++i) {
             for (size_t j = i; j < rows; ++j) {
                 g[i * rows + j] += cDotc(&M[i * cols + b], &M[j * cols + b], e - b);
             }
         }
     });
-    std::vector<cmplx_d> G(rows * rows, cmplx_d(0.0, 0.0));
+    std::vector<complex> G(rows * rows, ZERO_CMPLX);
     for (const auto& g : part) {
         for (size_t i = 0U; i < rows; ++i) {
             for (size_t j = i; j < rows; ++j) {
@@ -1614,11 +1687,11 @@ void QBridge::GramSvd(
             G[i * rows + j] = std::conj(G[j * rows + i]);
         }
     }
-    std::vector<double> lam;
+    std::vector<real1> lam;
     EighDesc(G, rows, lam, u);
     sv.resize(rows);
     for (size_t k = 0U; k < rows; ++k) {
-        sv[k] = (lam[k] > 0.0) ? std::sqrt(lam[k]) : 0.0;
+        sv[k] = (lam[k] > ZERO_R1) ? std::sqrt(lam[k]) : ZERO_R1;
     }
 }
 
@@ -1683,26 +1756,26 @@ void QBridge::StoreTensor(bitLenInt p, const Tensor& t)
     }
     const bitLenInt k = nd + bl + br;
     std::vector<complex> v((size_t)1U << k, ZERO_CMPLX);
-    std::vector<double> nrms(GetConcurrencyLevel(), 0.0);
+    std::vector<real1> nrms(GetConcurrencyLevel(), ZERO_R1);
     ParRange(D, 4096U, [&](size_t b, size_t e, unsigned th) {
-        double nrm = 0.0;
+        real1 nrm = ZERO_R1;
         for (size_t j = 0U; j < t.r; ++j) {
             for (size_t i = 0U; i < t.l; ++i) {
                 complex* out = &v[D * (i + BL * j)];
                 for (size_t x = b; x < e; ++x) {
                     const complex a = t.a[(i * D + x) * t.r + j];
                     out[x] = a;
-                    nrm += (double)norm(a);
+                    nrm += (real1)norm(a);
                 }
             }
         }
         nrms[th] += nrm;
     });
-    double nrm = 0.0;
-    for (const double& x : nrms) {
+    real1 nrm = ZERO_R1;
+    for (const real1& x : nrms) {
         nrm += x;
     }
-    const real1 scale = (real1)(1.0 / std::sqrt(nrm));
+    const real1 scale = (real1)(ONE_R1 / std::sqrt(nrm));
     ParRange(v.size(), 4096U, [&](size_t b, size_t e, unsigned th) {
         for (size_t x = b; x < e; ++x) {
             v[x] *= scale;
@@ -1726,10 +1799,10 @@ void QBridge::StoreTensor(bitLenInt p, const Tensor& t)
 
 // --- recompression -------------------------------------------------------------
 
-std::vector<size_t> QBridge::Select(const std::vector<double>& sv, bool exactOnly)
+std::vector<size_t> QBridge::Select(const std::vector<real1>& sv, bool exactOnly)
 {
     std::vector<size_t> idx;
-    if (sv.empty() || (sv[0U] <= 0.0)) {
+    if (sv.empty() || (sv[0U] <= ZERO_R1)) {
         idx.push_back(0U);
         return idx;
     }
@@ -1747,12 +1820,12 @@ std::vector<size_t> QBridge::Select(const std::vector<double>& sv, bool exactOnl
         return idx;
     }
     ++truncations;
-    double total = 0.0;
+    real1 total = ZERO_R1;
     for (size_t k = 0U; k < live; ++k) {
         total += sv[k] * sv[k];
     }
     if (!isBorn) {
-        double kept = 0.0;
+        real1 kept = ZERO_R1;
         for (size_t k = 0U; k < keep; ++k) {
             kept += sv[k] * sv[k];
             idx.push_back(k);
@@ -1760,16 +1833,16 @@ std::vector<size_t> QBridge::Select(const std::vector<double>& sv, bool exactOnl
         fidelityEstimate *= kept / total;
         return idx;
     }
-    std::vector<double> pg;
+    std::vector<real1> pg;
     for (size_t g = 0U; g < live; g += keep) {
-        double w = 0.0;
+        real1 w = ZERO_R1;
         for (size_t k = g; k < std::min(g + keep, live); ++k) {
             w += sv[k] * sv[k];
         }
         pg.push_back(w / total);
     }
-    double p2 = 0.0;
-    for (const double& w : pg) {
+    real1 p2 = ZERO_R1;
+    for (const real1& w : pg) {
         p2 += w * w;
     }
     fidelityEstimate *= p2;
@@ -1799,7 +1872,7 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
     for (bitLenInt k = start; k < end; ++k) {
         Tensor& A = T[k - start];
         std::vector<complex> q;
-        std::vector<cmplx_d> rr;
+        std::vector<complex> rr;
         size_t m;
         LeftFactor(A.a, A.l * A.d, A.r, q, rr, m);
         const size_t oldR = A.r;
@@ -1823,8 +1896,8 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
     for (bitLenInt k = end; k > lo; --k) {
         Tensor& M = T[k - start];
         const size_t cols = M.d * M.r;
-        std::vector<cmplx_d> u;
-        std::vector<double> sv;
+        std::vector<complex> u;
+        std::vector<real1> sv;
         GramSvd(M.a, M.l, cols, u, sv);
         const std::vector<size_t> idx = Select(sv, exactOnly);
         const size_t kk = idx.size();
@@ -1836,7 +1909,7 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
                 }
             }
         });
-        std::vector<cmplx_d> W(M.l * kk);
+        std::vector<complex> W(M.l * kk);
         for (size_t i = 0U; i < M.l; ++i) {
             for (size_t c = 0U; c < kk; ++c) {
                 W[i * kk + c] = u[i * M.l + idx[c]] * sv[idx[c]];
@@ -1856,10 +1929,10 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
                     if (pj == ZERO_CMPLX) {
                         continue;
                     }
-                    const cmplx_d pjd(pj);
+                    const complex pjd(pj);
                     // out[c] += pj * W[j][c]
                     real1* O = reinterpret_cast<real1*>(out);
-                    const cmplx_d* wj = &W[j * kk];
+                    const complex* wj = &W[j * kk];
                     for (size_t c = 0U; c < kk; ++c) {
                         O[2U * c] = (real1)((real1_f)O[2U * c] +
                             (real1_f)(pjd.real() * wj[c].real() - pjd.imag() * wj[c].imag()));
@@ -1890,7 +1963,7 @@ void QBridge::CompressWrap(bool exactOnly)
     Tensor A = TakeTensor(last), B = TakeTensor(0U);
     const size_t w = A.r, bcols = B.d * B.r;
     std::vector<complex> qa, qb;
-    std::vector<cmplx_d> ra, rb;
+    std::vector<complex> ra, rb;
     size_t m1, m2;
     LeftFactor(A.a, A.l * A.d, w, qa, ra, m1);
     std::vector<complex> bt(bcols * w);
@@ -1900,7 +1973,7 @@ void QBridge::CompressWrap(bool exactOnly)
         }
     }
     LeftFactor(bt, bcols, w, qb, rb, m2);
-    std::vector<cmplx_d> core(m1 * m2, cmplx_d(0.0, 0.0));
+    std::vector<complex> core(m1 * m2, ZERO_CMPLX);
     for (size_t i = 0U; i < m1; ++i) {
         for (size_t j = 0U; j < m2; ++j) {
             for (size_t c = 0U; c < w; ++c) {
@@ -1912,12 +1985,12 @@ void QBridge::CompressWrap(bool exactOnly)
     for (size_t i = 0U; i < core.size(); ++i) {
         corec[i] = complex((real1)core[i].real(), (real1)core[i].imag());
     }
-    std::vector<cmplx_d> u;
-    std::vector<double> sv;
+    std::vector<complex> u;
+    std::vector<real1> sv;
     GramSvd(corec, m1, m2, u, sv);
     const std::vector<size_t> idx = Select(sv, exactOnly);
     const size_t kk = idx.size();
-    std::vector<cmplx_d> vh(kk * m2, cmplx_d(0.0, 0.0));
+    std::vector<complex> vh(kk * m2, ZERO_CMPLX);
     for (size_t c = 0U; c < kk; ++c) {
         for (size_t j = 0U; j < m2; ++j) {
             for (size_t i = 0U; i < m1; ++i) {
@@ -1930,9 +2003,9 @@ void QBridge::CompressWrap(bool exactOnly)
     const size_t arows = A.l * A.d;
     par_for(0U, arows, [&](const size_t& x, const unsigned& cpu) {
         for (size_t c = 0U; c < kk; ++c) {
-            cmplx_d acc(0.0, 0.0);
+            complex acc(ZERO_R1, ZERO_R1);
             for (size_t i = 0U; i < m1; ++i) {
-                acc += cmplx_d(qa[x * m1 + i]) * u[i * m1 + idx[c]];
+                acc += complex(qa[x * m1 + i]) * u[i * m1 + idx[c]];
             }
             acc *= sv[idx[c]];
             nA.a[x * kk + c] = complex((real1)acc.real(), (real1)acc.imag());
@@ -1941,9 +2014,9 @@ void QBridge::CompressWrap(bool exactOnly)
     Tensor nB(kk, B.d, B.r);
     par_for(0U, bcols, [&](const size_t& x, const unsigned& cpu) {
         for (size_t c = 0U; c < kk; ++c) {
-            cmplx_d acc(0.0, 0.0);
+            complex acc(ZERO_R1, ZERO_R1);
             for (size_t j = 0U; j < m2; ++j) {
-                acc += vh[c * m2 + j] * cmplx_d(qb[x * m2 + j]);
+                acc += vh[c * m2 + j] * complex(qb[x * m2 + j]);
             }
             nB.a[c * bcols + x] = complex((real1)acc.real(), (real1)acc.imag());
         }
@@ -2026,26 +2099,26 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
     }
     const size_t cw = isRing ? T[0U].l : 1U;
     // Ring: right environments R[k][l, w, l', w'] with the wrap index open.
-    std::vector<std::vector<cmplx_d>> R(patchCount + 1U);
+    std::vector<std::vector<complex>> R(patchCount + 1U);
     if (isRing) {
-        R[patchCount].assign(cw * cw * cw * cw, cmplx_d(0.0, 0.0));
+        R[patchCount].assign(cw * cw * cw * cw, ZERO_CMPLX);
         for (size_t r = 0U; r < cw; ++r) {
             for (size_t s = 0U; s < cw; ++s) {
-                R[patchCount][((r * cw + r) * cw + s) * cw + s] = cmplx_d(1.0, 0.0);
+                R[patchCount][((r * cw + r) * cw + s) * cw + s] = complex(ONE_R1, ZERO_R1);
             }
         }
         for (bitLenInt k = patchCount - 1U; k > 0U; --k) {
             const Tensor& A = T[k];
-            const std::vector<cmplx_d>& Rn = R[k + 1U];
+            const std::vector<complex>& Rn = R[k + 1U];
             const size_t L = A.l, D = A.d, Rr = A.r;
             const unsigned nc = GetConcurrencyLevel();
-            std::vector<std::vector<cmplx_d>> part(nc, std::vector<cmplx_d>(L * cw * L * cw, cmplx_d(0.0, 0.0)));
+            std::vector<std::vector<complex>> part(nc, std::vector<complex>(L * cw * L * cw, ZERO_CMPLX));
             par_for(0U, D, [&](const size_t& d, const unsigned& cpu) {
-                std::vector<cmplx_d> tmp(L * cw * Rr * cw, cmplx_d(0.0, 0.0));
+                std::vector<complex> tmp(L * cw * Rr * cw, ZERO_CMPLX);
                 for (size_t l = 0U; l < L; ++l) {
                     for (size_t r = 0U; r < Rr; ++r) {
-                        const cmplx_d a(A.a[(l * D + d) * Rr + r]);
-                        if (a == cmplx_d(0.0, 0.0)) {
+                        const complex a(A.a[(l * D + d) * Rr + r]);
+                        if (a == ZERO_CMPLX) {
                             continue;
                         }
                         for (size_t w = 0U; w < cw; ++w) {
@@ -2057,11 +2130,11 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                         }
                     }
                 }
-                std::vector<cmplx_d>& out = part[cpu];
+                std::vector<complex>& out = part[cpu];
                 for (size_t lp = 0U; lp < L; ++lp) {
                     for (size_t s = 0U; s < Rr; ++s) {
-                        const cmplx_d b = std::conj(cmplx_d(A.a[(lp * D + d) * Rr + s]));
-                        if (b == cmplx_d(0.0, 0.0)) {
+                        const complex b = std::conj(complex(A.a[(lp * D + d) * Rr + s]));
+                        if (b == ZERO_CMPLX) {
                             continue;
                         }
                         for (size_t l = 0U; l < L; ++l) {
@@ -2074,7 +2147,7 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                     }
                 }
             });
-            R[k].assign(L * cw * L * cw, cmplx_d(0.0, 0.0));
+            R[k].assign(L * cw * L * cw, ZERO_CMPLX);
             for (const auto& pt : part) {
                 for (size_t i = 0U; i < pt.size(); ++i) {
                     R[k][i] += pt[i];
@@ -2084,7 +2157,7 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
     }
 
     struct Group {
-        std::vector<cmplx_d> X; // w x l
+        std::vector<complex> X; // w x l
         size_t rows, cols;
         unsigned count;
         std::vector<bool> bits;
@@ -2092,9 +2165,9 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
     std::vector<Group> groups(1U);
     groups[0U].rows = cw;
     groups[0U].cols = cw;
-    groups[0U].X.assign(cw * cw, cmplx_d(0.0, 0.0));
+    groups[0U].X.assign(cw * cw, ZERO_CMPLX);
     for (size_t w = 0U; w < cw; ++w) {
-        groups[0U].X[w * cw + w] = cmplx_d(1.0, 0.0);
+        groups[0U].X[w * cw + w] = complex(ONE_R1, ZERO_R1);
     }
     groups[0U].count = shots;
     groups[0U].bits.assign(qubitCount, false);
@@ -2105,23 +2178,23 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
         std::vector<Group> next;
         for (const Group& g : groups) {
             const size_t W = g.rows;
-            std::vector<cmplx_d> M(W * D * Rr, cmplx_d(0.0, 0.0));
+            std::vector<complex> M(W * D * Rr, ZERO_CMPLX);
             par_for(0U, D, [&](const size_t& d, const unsigned& cpu) {
                 for (size_t w = 0U; w < W; ++w) {
                     for (size_t l = 0U; l < g.cols; ++l) {
-                        const cmplx_d x = g.X[w * g.cols + l];
-                        if (x == cmplx_d(0.0, 0.0)) {
+                        const complex x = g.X[w * g.cols + l];
+                        if (x == ZERO_CMPLX) {
                             continue;
                         }
                         for (size_t r = 0U; r < Rr; ++r) {
-                            M[(w * D + d) * Rr + r] += x * cmplx_d(A.a[(l * D + d) * Rr + r]);
+                            M[(w * D + d) * Rr + r] += x * complex(A.a[(l * D + d) * Rr + r]);
                         }
                     }
                 }
             });
-            std::vector<double> prob(D, 0.0);
+            std::vector<real1> prob(D, ZERO_R1);
             par_for(0U, D, [&](const size_t& d, const unsigned& cpu) {
-                double pr = 0.0;
+                real1 pr = ZERO_R1;
                 if (!isRing) {
                     for (size_t w = 0U; w < W; ++w) {
                         for (size_t r = 0U; r < Rr; ++r) {
@@ -2129,12 +2202,12 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                         }
                     }
                 } else {
-                    const std::vector<cmplx_d>& Rn = R[k + 1U];
-                    cmplx_d acc(0.0, 0.0);
+                    const std::vector<complex>& Rn = R[k + 1U];
+                    complex acc(ZERO_R1, ZERO_R1);
                     for (size_t w = 0U; w < W; ++w) {
                         for (size_t r = 0U; r < Rr; ++r) {
-                            const cmplx_d m = M[(w * D + d) * Rr + r];
-                            if (m == cmplx_d(0.0, 0.0)) {
+                            const complex m = M[(w * D + d) * Rr + r];
+                            if (m == ZERO_CMPLX) {
                                 continue;
                             }
                             for (size_t s = 0U; s < Rr; ++s) {
@@ -2145,7 +2218,7 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                             }
                         }
                     }
-                    pr = std::max(acc.real(), 0.0);
+                    pr = std::max(acc.real(), ZERO_R1);
                 }
                 prob[d] = pr;
             });
@@ -2161,15 +2234,15 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                 ng.cols = Rr;
                 ng.count = dc.second;
                 ng.X.resize(W * Rr);
-                double nrm = 0.0;
+                real1 nrm = ZERO_R1;
                 for (size_t w = 0U; w < W; ++w) {
                     for (size_t r = 0U; r < Rr; ++r) {
                         ng.X[w * Rr + r] = M[(w * D + d) * Rr + r];
                         nrm += std::norm(ng.X[w * Rr + r]);
                     }
                 }
-                nrm = std::sqrt(nrm);
-                for (cmplx_d& x : ng.X) {
+                nrm = sqrt(nrm);
+                for (complex& x : ng.X) {
                     x /= nrm;
                 }
                 ng.bits = g.bits;
@@ -2280,8 +2353,8 @@ bool QBridge::ForceM(bitLenInt q, bool result, bool doForce)
     Locate(q, p, i);
     const real1_f p1 = Prob(q); // open chain: also leaves the centre at p, so collapsing p keeps canonical form
     if (!doForce) {
-        std::uniform_real_distribution<double> u(0.0, 1.0);
-        result = (u(sampler) < (double)p1);
+        std::uniform_real_distribution<real1_f> u(ZERO_R1_F, ONE_R1_F);
+        result = (u(sampler) < (real1_f)p1);
     }
     const real1_f pr = result ? p1 : (ONE_R1_F - p1);
     if (pr <= FP_NORM_EPSILON) {
@@ -2302,24 +2375,24 @@ void QBridge::GetQuantumState(complex* outputState)
     const size_t cw = T[0U].l;
     // C[w, x, r]: wrap index open on the left, accumulated data x, right bond r.
     size_t Dacc = T[0U].d, Rr = T[0U].r;
-    std::vector<cmplx_d> C(cw * Dacc * Rr);
+    std::vector<complex> C(cw * Dacc * Rr);
     for (size_t i = 0U; i < C.size(); ++i) {
-        C[i] = cmplx_d(T[0U].a[i]);
+        C[i] = complex(T[0U].a[i]);
     }
     for (bitLenInt k = 1U; k < patchCount; ++k) {
         const Tensor& A = T[k];
-        std::vector<cmplx_d> N(cw * Dacc * A.d * A.r, cmplx_d(0.0, 0.0));
+        std::vector<complex> N(cw * Dacc * A.d * A.r, ZERO_CMPLX);
         for (size_t w = 0U; w < cw; ++w) {
             for (size_t x = 0U; x < Dacc; ++x) {
                 for (size_t j = 0U; j < Rr; ++j) {
-                    const cmplx_d c = C[(w * Dacc + x) * Rr + j];
-                    if (c == cmplx_d(0.0, 0.0)) {
+                    const complex c = C[(w * Dacc + x) * Rr + j];
+                    if (c == ZERO_CMPLX) {
                         continue;
                     }
                     for (size_t xp = 0U; xp < A.d; ++xp) {
                         for (size_t q = 0U; q < A.r; ++q) {
                             N[(w * Dacc * A.d + (xp * Dacc + x)) * A.r + q] +=
-                                c * cmplx_d(A.a[(j * A.d + xp) * A.r + q]);
+                                c * complex(A.a[(j * A.d + xp) * A.r + q]);
                         }
                     }
                 }
@@ -2329,8 +2402,8 @@ void QBridge::GetQuantumState(complex* outputState)
         Rr = A.r;
         C.swap(N);
     }
-    double nrm = 0.0;
-    std::vector<cmplx_d> psi(Dacc, cmplx_d(0.0, 0.0));
+    real1 nrm = ZERO_R1;
+    std::vector<complex> psi(Dacc, ZERO_CMPLX);
     for (size_t x = 0U; x < Dacc; ++x) {
         for (size_t w = 0U; w < cw; ++w) {
             psi[x] += C[(w * Dacc + x) * Rr + (isRing ? w : 0U)];
@@ -2343,44 +2416,44 @@ void QBridge::GetQuantumState(complex* outputState)
     }
 }
 
-void QBridge::TransferStep(std::vector<cmplx_d>& E, size_t W, const Tensor& A, const Tensor& B)
+void QBridge::TransferStep(std::vector<complex>& E, size_t W, const Tensor& A, const Tensor& B)
 {
     // E'[w][ra][rb] = sum_{d, la, lb} E[w][la][lb] conj(A[la, d, ra]) B[lb, d, rb], for W open-index pairs w.
     const size_t LA = A.l, LB = B.l, RA = A.r, RB = B.r, D = A.d;
     const unsigned nc = GetConcurrencyLevel();
-    std::vector<std::vector<cmplx_d>> part(nc, std::vector<cmplx_d>(W * RA * RB, cmplx_d(0.0, 0.0)));
+    std::vector<std::vector<complex>> part(nc, std::vector<complex>(W * RA * RB, ZERO_CMPLX));
     ParRange(D, 64U, [&](size_t b, size_t e, unsigned th) {
-        std::vector<cmplx_d>& out = part[th];
-        std::vector<cmplx_d> tmp(LA * RB);
+        std::vector<complex>& out = part[th];
+        std::vector<complex> tmp(LA * RB);
         for (size_t d = b; d < e; ++d) {
             for (size_t w = 0U; w < W; ++w) {
-                const cmplx_d* Ew = &E[w * LA * LB];
+                const complex* Ew = &E[w * LA * LB];
                 // tmp[la][rb] = sum_lb E[w][la][lb] B[lb, d, rb]
-                std::fill(tmp.begin(), tmp.end(), cmplx_d(0.0, 0.0));
+                std::fill(tmp.begin(), tmp.end(), ZERO_CMPLX);
                 for (size_t lb = 0U; lb < LB; ++lb) {
                     const complex* brow = &B.a[(lb * D + d) * RB];
                     for (size_t la = 0U; la < LA; ++la) {
-                        const cmplx_d ev = Ew[la * LB + lb];
-                        if (ev == cmplx_d(0.0, 0.0)) {
+                        const complex ev = Ew[la * LB + lb];
+                        if (ev == ZERO_CMPLX) {
                             continue;
                         }
-                        cmplx_d* t = &tmp[la * RB];
+                        complex* t = &tmp[la * RB];
                         for (size_t rb = 0U; rb < RB; ++rb) {
-                            t[rb] += ev * cmplx_d(brow[rb]);
+                            t[rb] += ev * complex(brow[rb]);
                         }
                     }
                 }
                 // out[w][ra][rb] += sum_la conj(A[la, d, ra]) tmp[la][rb]
-                cmplx_d* ow = &out[w * RA * RB];
+                complex* ow = &out[w * RA * RB];
                 for (size_t la = 0U; la < LA; ++la) {
                     const complex* arow = &A.a[(la * D + d) * RA];
-                    const cmplx_d* t = &tmp[la * RB];
+                    const complex* t = &tmp[la * RB];
                     for (size_t ra = 0U; ra < RA; ++ra) {
-                        const cmplx_d av = std::conj(cmplx_d(arow[ra]));
-                        if (av == cmplx_d(0.0, 0.0)) {
+                        const complex av = std::conj(complex(arow[ra]));
+                        if (av == ZERO_CMPLX) {
                             continue;
                         }
-                        cmplx_d* o = &ow[ra * RB];
+                        complex* o = &ow[ra * RB];
                         for (size_t rb = 0U; rb < RB; ++rb) {
                             o[rb] += av * t[rb];
                         }
@@ -2389,7 +2462,7 @@ void QBridge::TransferStep(std::vector<cmplx_d>& E, size_t W, const Tensor& A, c
             }
         }
     });
-    E.assign(W * RA * RB, cmplx_d(0.0, 0.0));
+    E.assign(W * RA * RB, ZERO_CMPLX);
     for (const auto& pt : part) {
         for (size_t i = 0U; i < E.size(); ++i) {
             E[i] += pt[i];
@@ -2441,11 +2514,11 @@ real1_f QBridge::ExpectationPauliAll(const std::vector<bitLenInt>& bits, const s
     // Transfer matrices from the left. On a ring, the bra-side wrap index wa is fixed one value at a
     // time and the ket-side wrap index wb is carried (W = cw open pairs), so memory stays O(cw chi^2).
     const size_t cw = A[0U].l;
-    cmplx_d e(0.0, 0.0), n(0.0, 0.0);
+    complex e(ZERO_R1, ZERO_R1), n(ZERO_R1, ZERO_R1);
     for (size_t wa = 0U; wa < cw; ++wa) {
-        std::vector<cmplx_d> E(cw * cw * cw, cmplx_d(0.0, 0.0)), N;
+        std::vector<complex> E(cw * cw * cw, ZERO_CMPLX), N;
         for (size_t wb = 0U; wb < cw; ++wb) {
-            E[(wb * cw + wa) * cw + wb] = cmplx_d(1.0, 0.0);
+            E[(wb * cw + wa) * cw + wb] = complex(ONE_R1, ZERO_R1);
         }
         N = E;
         for (bitLenInt p = 0U; p < patchCount; ++p) {
