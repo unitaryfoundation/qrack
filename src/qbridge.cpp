@@ -45,8 +45,8 @@ void cheevd_(const char* jobz, const char* uplo, const int* n, std::complex<floa
 void zheevd_(const char* jobz, const char* uplo, const int* n, std::complex<double>* a, const int* lda, double* w,
     std::complex<double>* work, const int* lwork, double* rwork, const int* lrwork, int* iwork, const int* liwork,
     int* info, size_t jobzLen, size_t uploLen);
-}
 #endif
+}
 #endif
 
 namespace Qrack {
