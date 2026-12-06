@@ -1737,8 +1737,8 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
         ISBase(t);
         p += HALF_PI_R1;
     }
-    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < std::abs(p))) ||
-        (!isStochastic && !isMajorQuadrant && (std::abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
+    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < abs(p))) ||
+        (!isStochastic && !isMajorQuadrant && (abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
         if (p > ZERO_R1) {
             SBase(t);
         } else {
@@ -1747,7 +1747,7 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
     }
     pBuffer[t].real(ZERO_R1);
 
-    p = pPhase[t] ? -std::imag(pBuffer[t]) : std::imag(pBuffer[t]);
+    p = pPhase[t] ? -imag(pBuffer[t]) : imag(pBuffer[t]);
     HBase(t);
     ISBase(t);
     HBase(t);
@@ -1759,8 +1759,8 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
         ISBase(t);
         p += HALF_PI_R1;
     }
-    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < std::abs(p))) ||
-        (!isStochastic && !isMajorQuadrant && (std::abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
+    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < abs(p))) ||
+        (!isStochastic && !isMajorQuadrant && (abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
         if (p > ZERO_R1) {
             SBase(t);
         } else {
@@ -1773,7 +1773,7 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
     pBuffer[t].imag(ZERO_R1);
     pPhase[t] = false;
 
-    p = bPhase[t] ? -std::real(bBuffer[t]) : std::real(bBuffer[t]);
+    p = bPhase[t] ? -real(bBuffer[t]) : real(bBuffer[t]);
     HBase(t);
     while ((2 * p) > HALF_PI_R1) {
         SBase(t);
@@ -1783,8 +1783,8 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
         ISBase(t);
         p += HALF_PI_R1;
     }
-    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < std::abs(p))) ||
-        (!isStochastic && !isMajorQuadrant && (std::abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
+    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < abs(p))) ||
+        (!isStochastic && !isMajorQuadrant && (abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
         if (p > ZERO_R1) {
             SBase(t);
         } else {
@@ -1794,7 +1794,7 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
     HBase(t);
     bBuffer[t].real(ZERO_R1);
 
-    p = bPhase[t] ? -std::imag(bBuffer[t]) : std::imag(bBuffer[t]);
+    p = bPhase[t] ? -imag(bBuffer[t]) : imag(bBuffer[t]);
     ISBase(t);
     HBase(t);
     while ((2 * p) > HALF_PI_R1) {
@@ -1805,8 +1805,8 @@ void QStabilizer::FlushNearClifford(bitLenInt t)
         ISBase(t);
         p += HALF_PI_R1;
     }
-    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < std::abs(p))) ||
-        (!isStochastic && !isMajorQuadrant && (std::abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
+    if ((isStochastic && ((RandFloat() * HALF_PI_R1) < abs(p))) ||
+        (!isStochastic && !isMajorQuadrant && (abs(p) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
         if (p > ZERO_R1) {
             SBase(t);
         } else {
@@ -1848,8 +1848,8 @@ void QStabilizer::RZRaw(real1_f angle, bitLenInt t)
     // - (Major) reversed minor quadrant, applied
 
     // Stochastically, pick major or minor quadrant, applied
-    if ((isStochastic && (RandFloat() * HALF_PI_R1) < std::abs(angle)) ||
-        (!isStochastic && !isMajorQuadrant && (std::abs(angle) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
+    if ((isStochastic && (RandFloat() * HALF_PI_R1) < abs(angle)) ||
+        (!isStochastic && !isMajorQuadrant && (abs(angle) > (FP_NORM_EPSILON * HALF_PI_R1)))) {
         if (angle > 0) {
             S(t);
             angle = FixAnglePeriod(angle - HALF_PI_R1);

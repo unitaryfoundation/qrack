@@ -4142,7 +4142,7 @@ void QUnit::ApplyBuffer(PhaseShardPtr phaseShard, bitLenInt control, bitLenInt t
 
         if (phaseShard->isInvert) {
             bool didNegate = false;
-            if (std::abs(pc - HALF_R1_F) <= FP_NORM_EPSILON_F) {
+            if (abs(pc - HALF_R1_F) <= FP_NORM_EPSILON_F) {
                 if ((2 * Rand()) < ONE_R1_F) {
                     didNegate = true;
                 }

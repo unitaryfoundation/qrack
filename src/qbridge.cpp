@@ -12,13 +12,13 @@
 #include "qrack_types.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <iostream>
-#include <string>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <future>
+#include <iostream>
 #include <numeric>
+#include <string>
 
 // CBLAS and LAPACK are used only in single (FPPOW=5) or double (FPPOW=6) precision, matching real1: the
 // complex routines take untyped pointers, so a precision mismatch would compile and silently compute
@@ -61,8 +61,8 @@ static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const st
     cblas_cgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
 }
 // C (upper) += op(A)^H-style rank-k update: C += A^H A (t = CblasConjTrans) or A A^H (t = CblasNoTrans).
-static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<float>* A, int lda,
-    std::complex<float>* C, int ldc)
+static inline void qbridgeHerk(
+    CBLAS_TRANSPOSE t, int n, int k, const std::complex<float>* A, int lda, std::complex<float>* C, int ldc)
 {
     cblas_cherk(CblasRowMajor, CblasUpper, t, n, k, 1.0f, A, lda, 1.0f, C, ldc);
 }
@@ -73,8 +73,8 @@ static inline void qbridgeGemm(CBLAS_TRANSPOSE ta, int m, int n, int k, const st
     const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
     cblas_zgemm(CblasRowMajor, ta, CblasNoTrans, m, n, k, &one, A, lda, B, ldb, &zero, C, ldc);
 }
-static inline void qbridgeHerk(CBLAS_TRANSPOSE t, int n, int k, const std::complex<double>* A, int lda,
-    std::complex<double>* C, int ldc)
+static inline void qbridgeHerk(
+    CBLAS_TRANSPOSE t, int n, int k, const std::complex<double>* A, int lda, std::complex<double>* C, int ldc)
 {
     cblas_zherk(CblasRowMajor, CblasUpper, t, n, k, 1.0, A, lda, 1.0, C, ldc);
 }
@@ -105,7 +105,7 @@ static inline void qbridgeHeevd(const int* n, std::complex<double>* a, double* w
 // tighter than the double-precision floors (1e-12 on eigenvalues, 1e-6 on singular values).
 // (FP_NORM_EPSILON is epsilon / 4 for every real1, FP16 included.)
 static const real1 QBRIDGE_EIG_TOL = (real1)std::max(1e-12, 256.0 * (double)FP_NORM_EPSILON);
-static const real1 QBRIDGE_TOL = (real1)std::sqrt((double)QBRIDGE_EIG_TOL);
+static const real1 QBRIDGE_TOL = (real1)sqrt((double)QBRIDGE_EIG_TOL);
 
 static bitLenInt bondBits(size_t dim)
 {
@@ -147,8 +147,8 @@ static inline std::complex<real1> cDotc(const complex* a, const complex* b, size
 
 // C (m x n) = op(A) (m x k) . B (k x n), row-major, real1 complex; op(A) = A (m x k, leading dim lda)
 // or, if conjA, A^H with A stored k x m (leading dim lda). B has leading dim ldb, C leading dim n.
-static void QBridgeMatMul(const complex* A, bool conjA, size_t m, size_t k, size_t lda,
-    const complex* B, size_t n, size_t ldb, complex* C)
+static void QBridgeMatMul(
+    const complex* A, bool conjA, size_t m, size_t k, size_t lda, const complex* B, size_t n, size_t ldb, complex* C)
 {
     if (!m || !n) {
         return;
@@ -581,8 +581,8 @@ struct QBridgeDeviceBlas {
             accumulate ? ONE_R1 : ZERO_R1, c(), 0U, n, &q, nullptr));
 #else
         Check(CLBlastZherk(CLBlastLayoutRowMajor, CLBlastTriangleUpper,
-            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, ONE_R1, a(), 0U, lda, accumulate ? ONE_R1 : ZERO_R1,
-            c(), 0U, n, &q, nullptr));
+            conjTrans ? CLBlastTransposeConjugate : CLBlastTransposeNo, n, k, ONE_R1, a(), 0U, lda,
+            accumulate ? ONE_R1 : ZERO_R1, c(), 0U, n, &q, nullptr));
 #endif
     }
     // C (m x n) = A (m x k) . B (k x n), row-major; A, B and C are given as device buffers.
@@ -1020,10 +1020,10 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     const size_t mX = rankOf(lamX), mY = rankOf(lamY);
     std::vector<real1> sX(mX), sY(mY);
     for (size_t i = 0U; i < mX; ++i) {
-        sX[i] = (lamX[i] > ZERO_R1) ? std::sqrt(lamX[i]) : ONE_R1;
+        sX[i] = (lamX[i] > ZERO_R1) ? sqrt(lamX[i]) : ONE_R1;
     }
     for (size_t i = 0U; i < mY; ++i) {
-        sY[i] = (lamY[i] > ZERO_R1) ? std::sqrt(lamY[i]) : ONE_R1;
+        sY[i] = (lamY[i] > ZERO_R1) ? sqrt(lamY[i]) : ONE_R1;
     }
     // Core C = R_X P_Y (mX x mY): C[i][j] = sX[i] sY[j] sum_t conj(VX[t][i]) VY[t][j], summed over the
     // shared (k, b) index t (the operator-Schmidt index k pairs A_k with B_k, so KU == KV).
@@ -1419,7 +1419,7 @@ void QBridge::EighDesc(std::vector<complex>& A, size_t n, std::vector<real1>& la
         for (size_t i = 0U; i < m; ++i) {
             xn += std::norm(A[(k + 1U + i) * n + k]);
         }
-        xn = std::sqrt(xn);
+        xn = sqrt(xn);
         if (xn <= ZERO_R1) {
             continue;
         }
@@ -1435,7 +1435,7 @@ void QBridge::EighDesc(std::vector<complex>& A, size_t n, std::vector<real1>& la
         for (size_t i = 0U; i < m; ++i) {
             vn += std::norm(v[i]);
         }
-        vn = std::sqrt(vn);
+        vn = sqrt(vn);
         if (vn <= ZERO_R1) {
             continue;
         }
@@ -1627,7 +1627,7 @@ void QBridge::LeftFactor(const std::vector<complex>& a, size_t rows, size_t cols
     }
     std::vector<real1> s(m);
     for (size_t k = 0U; k < m; ++k) {
-        s[k] = (lam[k] > ZERO_R1) ? std::sqrt(lam[k]) : ONE_R1;
+        s[k] = (lam[k] > ZERO_R1) ? sqrt(lam[k]) : ONE_R1;
     }
     // Vs[j][k] = V[j][k] / s[k], as interleaved real1s
     std::vector<real1> Vs(2U * cols * m);
@@ -1700,7 +1700,7 @@ void QBridge::GramSvd(
     EighDesc(G, rows, lam, u);
     sv.resize(rows);
     for (size_t k = 0U; k < rows; ++k) {
-        sv[k] = (lam[k] > ZERO_R1) ? std::sqrt(lam[k]) : ZERO_R1;
+        sv[k] = (lam[k] > ZERO_R1) ? sqrt(lam[k]) : ZERO_R1;
     }
 }
 
@@ -1784,7 +1784,7 @@ void QBridge::StoreTensor(bitLenInt p, const Tensor& t)
     for (const real1& x : nrms) {
         nrm += x;
     }
-    const real1 scale = (real1)(ONE_R1 / std::sqrt(nrm));
+    const real1 scale = (real1)(ONE_R1 / sqrt(nrm));
     ParRange(v.size(), 4096U, [&](size_t b, size_t e, unsigned th) {
         for (size_t x = b; x < e; ++x) {
             v[x] *= scale;
@@ -1839,7 +1839,7 @@ std::vector<size_t> QBridge::Select(const std::vector<real1>& sv, bool exactOnly
             kept += sv[k] * sv[k];
             idx.push_back(k);
         }
-        fidelityEstimate *= kept / total;
+        fidelityEstimate *= (double)(kept / total);
         return idx;
     }
     std::vector<real1> pg;
@@ -1854,7 +1854,7 @@ std::vector<size_t> QBridge::Select(const std::vector<real1>& sv, bool exactOnly
     for (const real1& w : pg) {
         p2 += w * w;
     }
-    fidelityEstimate *= p2;
+    fidelityEstimate *= (double)p2;
     std::discrete_distribution<size_t> pick(pg.begin(), pg.end());
     const size_t g = pick(sampler) * keep;
     for (size_t k = g; k < std::min(g + keep, live); ++k) {
@@ -2346,7 +2346,7 @@ real1_f QBridge::Prob(bitLenInt q)
     if (isRing) {
         // No canonical form around a ring: contract the whole ring for <Z>.
         const real1_f z = ExpectationPauliAll({ q }, { PauliZ });
-        return std::min(ONE_R1_F, std::max(ZERO_R1_F, (ONE_R1_F - z) / 2));
+        return std::min((real1_s)ONE_R1_F, std::max((real1_s)ZERO_R1_F, (real1_s)((ONE_R1_F - z) / 2)));
     }
     // Open chain: with the centre moved (exactly) to patch p, every patch left of it is left-isometric and every
     // patch right of it right-isometric, so both environments contract to the identity on the bonds and the
@@ -2362,7 +2362,7 @@ bool QBridge::ForceM(bitLenInt q, bool result, bool doForce)
     Locate(q, p, i);
     const real1_f p1 = Prob(q); // open chain: also leaves the centre at p, so collapsing p keeps canonical form
     if (!doForce) {
-        std::uniform_real_distribution<real1_f> u(ZERO_R1_F, ONE_R1_F);
+        std::uniform_real_distribution<real1_s> u(ZERO_R1_F, ONE_R1_F);
         result = (u(sampler) < (real1_f)p1);
     }
     const real1_f pr = result ? p1 : (ONE_R1_F - p1);
@@ -2419,7 +2419,7 @@ void QBridge::GetQuantumState(complex* outputState)
         }
         nrm += std::norm(psi[x]);
     }
-    nrm = std::sqrt(nrm);
+    nrm = sqrt(nrm);
     for (size_t x = 0U; x < Dacc; ++x) {
         outputState[x] = complex((real1)(psi[x].real() / nrm), (real1)(psi[x].imag() / nrm));
     }

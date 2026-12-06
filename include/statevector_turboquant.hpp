@@ -56,7 +56,7 @@ namespace Qrack {
 static inline std::vector<real1> _tq_make_rotation(const size_t d, const uint64_t seed)
 {
     std::mt19937_64 rng(seed);
-    std::normal_distribution<real1_f> normal(ZERO_R1_F, ONE_R1_F);
+    std::normal_distribution<real1_s> normal(ZERO_R1_F, ONE_R1_F);
     std::vector<real1> R(d * d);
     for (auto& v : R) {
         v = (real1)normal(rng);
@@ -66,7 +66,7 @@ static inline std::vector<real1> _tq_make_rotation(const size_t d, const uint64_
         for (size_t i = 0U; i < d; ++i) {
             nrm += R[j * d + i] * R[j * d + i];
         }
-        nrm = std::sqrt(nrm);
+        nrm = sqrt(nrm);
         if (nrm < (real1)1e-8)
             nrm = (real1)1e-8;
         for (size_t i = 0U; i < d; ++i) {
@@ -331,7 +331,7 @@ struct TurboBlock {
             for (size_t j = 0U; j < D2; ++j) {
                 sum += v_rot[j] * v_rot[j];
             }
-            block_scale = std::sqrt(sum / (real1)D2 + (real1)1e-8);
+            block_scale = sqrt(sum / (real1)D2 + (real1)1e-8);
             initialized = true;
         }
 

@@ -7446,7 +7446,7 @@ static real1_f qbridge_fidelity(QBridge& br, QInterfacePtr ref, bitLenInt n)
 static void qbridge_random_circuit(QBridge& br, QInterfacePtr ref, bitLenInt n, int depth, unsigned seed)
 {
     std::mt19937 g(seed);
-    std::uniform_real_distribution<real1_f> ang(-PI_R1, PI_R1);
+    std::uniform_real_distribution<real1_s> ang(real1_s(-PI_R1), real1_s(PI_R1));
     std::uniform_int_distribution<int> pick(0, 6);
     std::uniform_int_distribution<int> qd(0, (int)n - 1);
     const complex z[4U]{ ONE_CMPLX, ZERO_CMPLX, ZERO_CMPLX, -ONE_CMPLX };
@@ -7603,7 +7603,7 @@ TEST_CASE("test_qbridge_mid_circuit_measure", "[qbridge]")
         QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
         qbridge_random_circuit(br, ref, n, 3, 41U + c);
         for (bitLenInt q = 0U; q < n; ++q) {
-            REQUIRE(std::abs(br.Prob(q) - ref->Prob(q)) < (real1_f)1e-3f);
+            REQUIRE(abs(br.Prob(q) - ref->Prob(q)) < (real1_f)1e-3f);
         }
         // Forced outcome on a qubit in the middle of the chain, then more gates on both.
         const bitLenInt q1 = 3U;
@@ -7618,7 +7618,7 @@ TEST_CASE("test_qbridge_mid_circuit_measure", "[qbridge]")
         ref->ForceM(q2, r2);
         REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
         for (bitLenInt q = 0U; q < n; ++q) {
-            REQUIRE(std::abs(br.Prob(q) - ref->Prob(q)) < (real1_f)1e-3f);
+            REQUIRE(abs(br.Prob(q) - ref->Prob(q)) < (real1_f)1e-3f);
         }
     }
     // Clones must not repeat each other's random draws: |+> measured in 64 clones gives both outcomes.
@@ -7665,7 +7665,7 @@ TEST_CASE("test_qbridge_wide_shots", "[qbridge]")
     // Mid-circuit measurement on the last qubit collapses all 72.
     const bool r = br.M(n - 1U);
     for (const bitLenInt& q : { (bitLenInt)0U, (bitLenInt)35U, (bitLenInt)70U }) {
-        REQUIRE(std::abs(br.Prob(q) - (r ? ONE_R1_F : ZERO_R1_F)) < (real1_f)1e-4f);
+        REQUIRE(abs(br.Prob(q) - (r ? ONE_R1_F : ZERO_R1_F)) < (real1_f)1e-4f);
     }
 }
 
@@ -7692,7 +7692,7 @@ TEST_CASE("test_qbridge_pauli_expectation", "[qbridge]")
             }
             const real1_f e = br.ExpectationPauliAll(qs, ps);
             const real1_f r = ref->ExpectationPauliAll(qs, ps);
-            REQUIRE(std::abs(e - r) < (real1_f)1e-3f);
+            REQUIRE(abs(e - r) < (real1_s)1e-3f);
         }
     }
 }

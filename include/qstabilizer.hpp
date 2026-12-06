@@ -270,14 +270,14 @@ public:
     void SetMajorQuadrant(bitLenInt t, bool b)
     {
         const real1_f angle = std::real(pPhase[t] ? -pBuffer[t] : pBuffer[t]);
-        if (b != ((2 * std::abs(angle)) < HALF_PI_R1)) {
+        if (b != ((2 * abs(angle)) < HALF_PI_R1)) {
             FlipQuadrant(t);
         }
     }
     void FlipQuadrant(bitLenInt t)
     {
         real1_f angle = std::real(pPhase[t] ? -pBuffer[t] : pBuffer[t]);
-        if (std::abs(angle) <= (FP_NORM_EPSILON * HALF_PI_R1)) {
+        if (abs(angle) <= (FP_NORM_EPSILON * HALF_PI_R1)) {
             return;
         }
         if (angle > 0) {
