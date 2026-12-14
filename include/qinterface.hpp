@@ -2210,16 +2210,11 @@ public:
         CINC(invToSub, inOutStart, length, controls);
     }
 
-    /** Add a classical integer to the register, with sign and without carry. */
-    virtual void INCS(const bitCapInt& toAdd, bitLenInt start, bitLenInt length, bitLenInt overflowIndex)
-    {
-        const bitCapInt signMask = pow2(length - 1U);
-        INC(signMask, start, length);
-        INCDECC(toAdd & ~signMask, start, length, overflowIndex);
-        if (bi_compare_0(toAdd & signMask) == 0) {
-            DEC(signMask, start, length);
-        }
-    }
+    /**
+     * Add a classical integer to the register, with sign and without carry. (Flips phase on signed overflow, if the
+     * overflow qubit is set; the overflow qubit itself is not changed.)
+     */
+    virtual void INCS(const bitCapInt& toAdd, bitLenInt start, bitLenInt length, bitLenInt overflowIndex);
 
     /** Subtract a classical integer from the register, with sign and without carry. */
     virtual void DECS(const bitCapInt& toSub, bitLenInt start, bitLenInt length, bitLenInt overflowIndex)
@@ -2228,34 +2223,174 @@ public:
         INCS(invToSub, start, length, overflowIndex);
     }
 
+    /*
+     * Gate-decomposition defaults for the rest of the QAlu API
+     *
+     * Each of these is built only from QInterface gates (multiply-controlled X and phase, with arbitrary control
+     * permutation; Swap/CSwap; and, where noted, measurement via M() or SetReg(), mirroring the native engine). They
+     * reproduce QEngineCPU's results, including phase, on every input where QEngineCPU's operation is a unitary
+     * permutation. Where an operation needs scratch qubits, they are taken with Allocate() at the end of the register
+     * and returned with Dispose(..., ZERO_BCI), which fails loudly if one was not left clean.
+     *
+     * Costs: the adders are O(n^2) multiply-controlled gates; MUL/DIV and (C)(I)MULModNOut are O(n^3);
+     * (C)POWModNOut is O(n^4) when gcd(base, modN) == 1 (with n + 1 scratch qubits) and otherwise falls back to an
+     * O(2^n n) lookup table. IndexedLDA/ADC/SBC and Hash are classical lookup tables by definition, so they are
+     * exponential in the index (or hashed) register width.
+     */
+
     /** Multiplication modulo N by integer, (out of place) */
     virtual void MULModNOut(
         const bitCapInt& toMul, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart, bitLenInt length)
     {
-        throw std::logic_error("QInterface::MULModNOut not implemented!");
+        CMULModNOut(toMul, modN, inStart, outStart, length, std::vector<bitLenInt>());
     }
 
     /** Inverse of multiplication modulo N by integer, (out of place) */
     virtual void IMULModNOut(
         const bitCapInt& toMul, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart, bitLenInt length)
     {
-        throw std::logic_error("QInterface::IMULModNOut not implemented!");
+        CIMULModNOut(toMul, modN, inStart, outStart, length, std::vector<bitLenInt>());
     }
 
     /** Controlled multiplication modulo N by integer, (out of place) */
     virtual void CMULModNOut(const bitCapInt& toMul, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart,
-        bitLenInt length, const std::vector<bitLenInt>& controls)
-    {
-        throw std::logic_error("QInterface::CMULModNOut not implemented!");
-    }
+        bitLenInt length, const std::vector<bitLenInt>& controls);
 
     /** Inverse of controlled multiplication modulo N by integer, (out of place) */
     virtual void CIMULModNOut(const bitCapInt& toMul, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart,
-        bitLenInt length, const std::vector<bitLenInt>& controls)
+        bitLenInt length, const std::vector<bitLenInt>& controls);
+
+    /** Raise a classical base to a quantum power, modulo N, (out of place) */
+    virtual void POWModNOut(
+        const bitCapInt& base, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart, bitLenInt length);
+
+    /** Controlled, raise a classical base to a quantum power, modulo N, (out of place) */
+    virtual void CPOWModNOut(const bitCapInt& base, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart,
+        bitLenInt length, const std::vector<bitLenInt>& controls);
+
+    /** Multiply by integer */
+    virtual void MUL(const bitCapInt& toMul, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length)
     {
-        throw std::logic_error("QInterface::CIMULModNOut not implemented!");
+        CMUL(toMul, inOutStart, carryStart, length, std::vector<bitLenInt>());
     }
 
+    /** Divide by integer */
+    virtual void DIV(const bitCapInt& toDiv, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length)
+    {
+        CDIV(toDiv, inOutStart, carryStart, length, std::vector<bitLenInt>());
+    }
+
+    /** Controlled multiplication by integer */
+    virtual void CMUL(const bitCapInt& toMul, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length,
+        const std::vector<bitLenInt>& controls);
+
+    /** Controlled division by integer */
+    virtual void CDIV(const bitCapInt& toDiv, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length,
+        const std::vector<bitLenInt>& controls);
+
+    /**
+     * Common driver method behind INCSC and DECSC (without overflow flag): add with carry, and flip phase on signed
+     * overflow. (Assumes the carry is |0>.)
+     */
+    virtual void INCDECSC(const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt carryIndex);
+
+    /**
+     * Common driver method behind INCSC and DECSC (with overflow flag): add with carry, and flip phase on signed
+     * overflow if the overflow qubit is set. (Assumes the carry is |0>.)
+     */
+    virtual void INCDECSC(
+        const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt overflowIndex, bitLenInt carryIndex);
+
+    /** Flip the phase of every permutation of the register less than "greaterPerm" */
+    virtual void PhaseFlipIfLess(const bitCapInt& greaterPerm, bitLenInt start, bitLenInt length);
+
+    /** Flip the phase of every permutation of the register less than "greaterPerm," if "flagIndex" is set */
+    virtual void CPhaseFlipIfLess(const bitCapInt& greaterPerm, bitLenInt start, bitLenInt length, bitLenInt flagIndex);
+
+#if ENABLE_BCD
+    /** Add classical BCD integer (without sign) */
+    virtual void INCBCD(const bitCapInt& toAdd, bitLenInt start, bitLenInt length);
+
+    /** Common driver method behind INCBCDC and DECBCDC: add classical BCD integer, XOR-ing the carry-out */
+    virtual void INCDECBCDC(const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt carryIndex);
+#endif
+
+    /** Set "value" register bits based on a read from classical memory "values," indexed by the "index" register */
+    virtual bitCapInt IndexedLDA(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, const unsigned char* values, bool resetValue = true);
+
+    /** Add to "value" register, with carry, based on an indexed read from classical memory */
+    virtual bitCapInt IndexedADC(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, bitLenInt carryIndex, const unsigned char* values);
+
+    /** Subtract from "value" register, with carry, based on an indexed read from classical memory */
+    virtual bitCapInt IndexedSBC(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, bitLenInt carryIndex, const unsigned char* values);
+
+    /** Transform a register via lookup through a (permutation) hash table */
+    virtual void Hash(bitLenInt start, bitLenInt length, const unsigned char* values);
+
+protected:
+    /*
+     * Building blocks for the gate-decomposition ALU defaults. Registers are little-endian lists of qubit indices,
+     * and "controls" fire on "controlPerm" (bit i of controlPerm is the required value of controls[i]).
+     */
+
+    /** X on "target," conditioned on "controls" matching "controlPerm" (plain X if there are no controls) */
+    void UCX(const std::vector<bitLenInt>& controls, bitLenInt target, const bitCapInt& controlPerm)
+    {
+        if (controls.empty()) {
+            X(target);
+        } else {
+            UCInvert(controls, ONE_CMPLX, ONE_CMPLX, target, controlPerm);
+        }
+    }
+
+    /** Add a classical integer to register "bits" (modulo 2^bits.size()), conditioned on the controls */
+    void UCAddConst(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls,
+        const bitCapInt& controlPerm);
+
+    /**
+     * Add a classical integer to register "bits" modulo "modN," conditioned on the controls. Requires the register
+     * to hold a value less than modN, and modN <= 2^bits.size(); "flag" must be |0> and is returned to |0>.
+     */
+    void UCModNAddConst(const bitCapInt& toAdd, const bitCapInt& modN, const std::vector<bitLenInt>& bits,
+        bitLenInt flag, const std::vector<bitLenInt>& controls, const bitCapInt& controlPerm);
+
+    /** Flip the phase of every value of "bits" less than "greaterPerm," conditioned on the controls */
+    void UCPhaseFlipIfLess(const bitCapInt& greaterPerm, const std::vector<bitLenInt>& bits,
+        const std::vector<bitLenInt>& controls, const bitCapInt& controlPerm);
+
+    /** Exchange basis states "perm1" and "perm2" of register "bits," conditioned on the controls */
+    void UCSwapPerms(const bitCapInt& perm1, const bitCapInt& perm2, const std::vector<bitLenInt>& bits,
+        const std::vector<bitLenInt>& controls, const bitCapInt& controlPerm);
+
+    /** Apply the cycle perms[0] -> perms[1] -> ... -> perms.back() -> perms[0] to register "bits" */
+    void UCCyclePerms(const std::vector<bitCapInt>& perms, const std::vector<bitLenInt>& bits,
+        const std::vector<bitLenInt>& controls, const bitCapInt& controlPerm);
+
+    /** Cyclically rotate the qubits of "bits" so that bit i moves to bit (i + shift) % bits.size() */
+    void UCRotateBits(bitLenInt shift, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls);
+
+    /** Driver behind CMUL and CDIV, in place on the (inOut, carry) register pair */
+    void CMULDIVGates(const bitCapInt& toMul, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length,
+        const std::vector<bitLenInt>& controls, bool inverse);
+
+    /** Driver behind the MULModNOut family: out += in * toMul (mod N), or its inverse */
+    void CMULModNOutGates(const bitCapInt& toMul, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart,
+        bitLenInt length, const std::vector<bitLenInt>& controls, bool inverse);
+
+    /** Driver behind IndexedADC and IndexedSBC: add (or subtract) an indexed classical value, with carry */
+    void IndexedAddGates(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart, bitLenInt valueLength,
+        bitLenInt carryIndex, const unsigned char* values, bool subtract);
+
+#if ENABLE_BCD
+    /** Driver behind INCBCD (no carry) and INCDECBCDC (carry-out XOR-ed into carryIndex) */
+    void INCDECBCDCGates(
+        const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt carryIndex, bool useCarry);
+#endif
+
+public:
     /**
      * Quantum analog of classical "Full Adder" gate
      *

@@ -246,6 +246,80 @@ public:
     {
         QInterface::CIMULModNOut(toMul, modN, inStart, outStart, length, controls);
     }
+    virtual void POWModNOut(
+        const bitCapInt& base, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart, bitLenInt length)
+    {
+        QInterface::POWModNOut(base, modN, inStart, outStart, length);
+    }
+    virtual void CPOWModNOut(const bitCapInt& base, const bitCapInt& modN, bitLenInt inStart, bitLenInt outStart,
+        bitLenInt length, const std::vector<bitLenInt>& controls)
+    {
+        QInterface::CPOWModNOut(base, modN, inStart, outStart, length, controls);
+    }
+    virtual void MUL(const bitCapInt& toMul, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length)
+    {
+        QInterface::MUL(toMul, inOutStart, carryStart, length);
+    }
+    virtual void DIV(const bitCapInt& toDiv, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length)
+    {
+        QInterface::DIV(toDiv, inOutStart, carryStart, length);
+    }
+    virtual void CMUL(const bitCapInt& toMul, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length,
+        const std::vector<bitLenInt>& controls)
+    {
+        QInterface::CMUL(toMul, inOutStart, carryStart, length, controls);
+    }
+    virtual void CDIV(const bitCapInt& toDiv, bitLenInt inOutStart, bitLenInt carryStart, bitLenInt length,
+        const std::vector<bitLenInt>& controls)
+    {
+        QInterface::CDIV(toDiv, inOutStart, carryStart, length, controls);
+    }
+    virtual void INCDECSC(const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt carryIndex)
+    {
+        QInterface::INCDECSC(toMod, start, length, carryIndex);
+    }
+    virtual void INCDECSC(
+        const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt overflowIndex, bitLenInt carryIndex)
+    {
+        QInterface::INCDECSC(toMod, start, length, overflowIndex, carryIndex);
+    }
+    virtual void PhaseFlipIfLess(const bitCapInt& greaterPerm, bitLenInt start, bitLenInt length)
+    {
+        QInterface::PhaseFlipIfLess(greaterPerm, start, length);
+    }
+    virtual void CPhaseFlipIfLess(const bitCapInt& greaterPerm, bitLenInt start, bitLenInt length, bitLenInt flagIndex)
+    {
+        QInterface::CPhaseFlipIfLess(greaterPerm, start, length, flagIndex);
+    }
+#if ENABLE_BCD
+    virtual void INCBCD(const bitCapInt& toAdd, bitLenInt start, bitLenInt length)
+    {
+        QInterface::INCBCD(toAdd, start, length);
+    }
+    virtual void INCDECBCDC(const bitCapInt& toMod, bitLenInt start, bitLenInt length, bitLenInt carryIndex)
+    {
+        QInterface::INCDECBCDC(toMod, start, length, carryIndex);
+    }
+#endif
+    virtual bitCapInt IndexedLDA(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, const unsigned char* values, bool resetValue = true)
+    {
+        return QInterface::IndexedLDA(indexStart, indexLength, valueStart, valueLength, values, resetValue);
+    }
+    virtual bitCapInt IndexedADC(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, bitLenInt carryIndex, const unsigned char* values)
+    {
+        return QInterface::IndexedADC(indexStart, indexLength, valueStart, valueLength, carryIndex, values);
+    }
+    virtual bitCapInt IndexedSBC(bitLenInt indexStart, bitLenInt indexLength, bitLenInt valueStart,
+        bitLenInt valueLength, bitLenInt carryIndex, const unsigned char* values)
+    {
+        return QInterface::IndexedSBC(indexStart, indexLength, valueStart, valueLength, carryIndex, values);
+    }
+    virtual void Hash(bitLenInt start, bitLenInt length, const unsigned char* values)
+    {
+        QInterface::Hash(start, length, values);
+    }
 #endif
 
     using QInterface::Swap;

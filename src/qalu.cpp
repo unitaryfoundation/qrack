@@ -155,7 +155,9 @@ void QAlu::DECSC(const bitCapInt& toSub, bitLenInt start, bitLenInt length, bitL
 /// Subtract BCD integer (without sign)
 void QAlu::DECBCD(const bitCapInt& toSub, bitLenInt inOutStart, bitLenInt length)
 {
-    const bitCapInt invToSub = intPow(10U, length / 4U) - toSub;
+    // (Reduce first, as DECBCDC does, so the subtraction cannot wrap.)
+    const bitCapInt maxVal = intPow(10U, length / 4U);
+    const bitCapInt invToSub = maxVal - (toSub % maxVal);
     INCBCD(invToSub, inOutStart, length);
 }
 
