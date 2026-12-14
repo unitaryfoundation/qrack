@@ -1427,7 +1427,7 @@ bitCapInt QEngineCPU::IndexedSBC(bitLenInt indexStart, bitLenInt indexLength, bi
 
             nStateVec->write(outputRes | inputRes | otherRes | carryRes, stateVec->read(lcv));
         };
-        par_for_skip(0, maxQPowerOcl, skipPower, valueLength, fn);
+        par_for_skip(0, maxQPowerOcl, skipPower, 1U, fn);
     }
 
     // We dealloc the old state vector and replace it with the one we
