@@ -48,7 +48,7 @@ namespace Qrack {
 #define DISPATCH_WRITE(waitVec, buff, size, array)                                                                     \
     device_context->EmplaceEvent([&](cl::Event& event) {                                                               \
         tryOcl("Failed to enqueue buffer write",                                                                       \
-            [&] { return queue.enqueueWriteBuffer(buff, CL_TRUE, 0U, size, array, waitVec.get(), &event); });          \
+            [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, waitVec.get(), &event); });         \
     });
 
 #define DISPATCH_BLOCK_READ(waitVec, buff, offset, length, array)                                                      \
@@ -1502,7 +1502,7 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
 
     EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     const bitCapIntOcl largerPower = partPower > remainderPower ? partPower : remainderPower;
 
@@ -1527,7 +1527,7 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
 
         poolItem = GetFreePoolItem();
         EventVecPtr waitVec2 = ResetWaitEvents();
-        DISPATCH_WRITE(waitVec2, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
+        DISPATCH_BLOCK_WRITE(waitVec2, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl), bciArgs);
 
         const size_t ngc2 = FixWorkItemCount(partPower, nrmGroupCount);
         const size_t ngs2 = FixGroupSize(ngc2, nrmGroupSize);
@@ -1568,7 +1568,7 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
     bciArgs[0] = maxQPowerOcl;
     poolItem = GetFreePoolItem();
     EventVecPtr waitVec3 = ResetWaitEvents();
-    DISPATCH_WRITE(waitVec3, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
+    DISPATCH_BLOCK_WRITE(waitVec3, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl), bciArgs);
 
     const size_t ngc3 = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
     const size_t ngs3 = FixGroupSize(ngc, nrmGroupSize);
@@ -1635,7 +1635,7 @@ void QEngineOCL::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dis
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ remainderPower, length, skipMask, disposedRes, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     SetQubitCount(nLength);
 
@@ -2156,7 +2156,7 @@ void QEngineOCL::CArithmeticCall(OCLAPI api_call, const bitCapIntOcl (&bciArgs)[
     }
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * BCI_ARG_LEN, bciArgs);
+    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) * BCI_ARG_LEN, bciArgs);
 
     const bitCapIntOcl maxI = bciArgs[0];
     const size_t ngc = FixWorkItemCount(maxI, nrmGroupCount);
@@ -2729,7 +2729,7 @@ void QEngineOCL::xMULx(OCLAPI api_call, const bitCapIntOcl* bciArgs, BufferPtr c
     ClearBuffer(nStateBuffer, 0U, maxQPowerOcl);
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 10U, bciArgs);
+    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) * 10U, bciArgs);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
