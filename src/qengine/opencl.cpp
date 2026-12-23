@@ -44,7 +44,8 @@ namespace Qrack {
     tryOcl("Failed to enqueue buffer write",                                                                           \
         [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, nullptr, &clEvent); });
 
-// This must block: the host arrays are usually on the caller's stack, and the caller might return first.
+// This does not block: "array" must outlive the write. If the caller doesn't wait before returning, then use
+// DISPATCH_BLOCK_WRITE() instead.
 #define DISPATCH_WRITE(waitVec, buff, size, array)                                                                     \
     device_context->EmplaceEvent([&](cl::Event& event) {                                                               \
         tryOcl("Failed to enqueue buffer write",                                                                       \
@@ -470,6 +471,11 @@ void QEngineOCL::DispatchQueue()
             }
 
             wait_queue_items.pop_front();
+
+            // Pool items correspond to queue items by position, so they must always advance together.
+            if (poolItems.size() > 1U) {
+                rotate(poolItems.begin(), poolItems.begin() + 1, poolItems.end());
+            }
 
             if (wait_queue_items.empty()) {
                 return;
