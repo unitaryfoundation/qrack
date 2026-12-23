@@ -497,6 +497,9 @@ void QEngineCUDA::DispatchQueue()
     case OCL_API_DISPOSESTATE:
         CUDA_KERNEL_5(disposestate, qCudaCmplx, bitCapIntOcl, qCudaCmplx, qCudaCmplx, bitCapIntOcl);
         break;
+    case OCL_API_MAXNORM:
+        CUDA_KERNEL_5(maxnorm, qCudaCmplx, bitCapIntOcl, qCudaReal1, qCudaReal1, bitCapIntOcl);
+        break;
     case OCL_API_PROB:
         CUDA_KERNEL_3(prob, qCudaCmplx, bitCapIntOcl, qCudaReal1);
         break;
@@ -1420,6 +1423,48 @@ bitLenInt QEngineCUDA::Compose(QEngineCUDAPtr toCopy, bitLenInt start)
     return result;
 }
 
+void QEngineCUDA::PhaseReference(bitLenInt start, bitLenInt length, bitCapIntOcl& refRemainder, bitCapIntOcl& refPart)
+{
+    const size_t maxNgc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
+    BufferPtr normsBuffer = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * maxNgc);
+    BufferPtr permsBuffer = MakeBuffer(CL_MEM_READ_WRITE, sizeof(bitCapIntOcl) * maxNgc);
+    std::unique_ptr<real1[]> maxNorms(new real1[maxNgc]);
+    std::unique_ptr<bitCapIntOcl[]> maxPerms(new bitCapIntOcl[maxNgc]);
+
+    const auto maxNorm = [&](bitCapIntOcl maxI, bitCapIntOcl offset, bitLenInt shift, real1 cap, real1& best) {
+        const bitCapIntOcl bciArgs[3U]{ maxI, offset, shift };
+        PoolItemPtr poolItem = GetFreePoolItem();
+        DISPATCH_BLOCK_WRITE(poolItem->ulongBuffer, 0U, sizeof(bitCapIntOcl) * 3U, bciArgs);
+        DISPATCH_BLOCK_WRITE(poolItem->realBuffer, 0U, sizeof(real1), &cap);
+
+        const size_t ngc = FixWorkItemCount(maxI, nrmGroupCount);
+        const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
+        WaitCall(OCL_API_MAXNORM, ngc, ngs,
+            { stateBuffer, poolItem->ulongBuffer, poolItem->realBuffer, normsBuffer, permsBuffer });
+        tryCuda("Failed to read buffer",
+            [&] { return cudaMemcpy(maxNorms.get(), normsBuffer.get(), sizeof(real1) * ngc, cudaMemcpyDeviceToHost); });
+        tryCuda("Failed to read buffer", [&] {
+            return cudaMemcpy(maxPerms.get(), permsBuffer.get(), sizeof(bitCapIntOcl) * ngc, cudaMemcpyDeviceToHost);
+        });
+
+        best = ZERO_R1;
+        bitCapIntOcl bestPerm = 0U;
+        for (size_t i = 0U; i < ngc; ++i) {
+            if ((maxNorms[i] > best) || ((maxNorms[i] == best) && (maxPerms[i] < bestPerm))) {
+                best = maxNorms[i];
+                bestPerm = maxPerms[i];
+            }
+        }
+
+        return bestPerm;
+    };
+
+    real1 best;
+    const bitCapIntOcl partMask = (pow2Ocl(length) - 1U) << start;
+    refRemainder = maxNorm(maxQPowerOcl, 0U, 0U, (real1)65504.0f, best) & ~partMask;
+    refPart = maxNorm(pow2Ocl(length), refRemainder, start, best * PHASE_REFERENCE_RATIO, best) << start;
+}
+
 void QEngineCUDA::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCUDAPtr destination)
 {
     // "Dispose" is basically the same as decompose, except "Dispose" throws the removed bits away.
@@ -1475,15 +1520,14 @@ void QEngineCUDA::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCUD
     const bitCapIntOcl remainderPower = pow2Ocl(nLength);
     const bitCapIntOcl oMaxQPower = maxQPowerOcl;
     bitCapIntOcl bciArgs[BCI_ARG_LEN]{ partPower, remainderPower, start, length, 0U, 0U, 0U, 0U, 0U, 0U };
+    PhaseReference(start, length, bciArgs[4U], bciArgs[5U]);
 
     const size_t remainderDiff = 2 * sizeof(real1) * remainderPower;
     AddAlloc(remainderDiff);
 
     // The "remainder" bits will always be maintained.
     BufferPtr probBuffer1 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * remainderPower);
-    ClearBuffer(probBuffer1, 0U, remainderPower >> 1U);
     BufferPtr angleBuffer1 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * remainderPower);
-    ClearBuffer(angleBuffer1, 0U, remainderPower >> 1U);
 
     // The removed "part" is only necessary for Decompose.
     BufferPtr probBuffer2, angleBuffer2;
@@ -1491,13 +1535,11 @@ void QEngineCUDA::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCUD
     if (destination) {
         AddAlloc(2 * sizeof(real1) * partPower);
         probBuffer2 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * partPower);
-        ClearBuffer(probBuffer2, 0U, partPower >> 1U);
         angleBuffer2 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * partPower);
-        ClearBuffer(angleBuffer2, 0U, partPower >> 1U);
     }
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_BLOCK_WRITE(poolItem->ulongBuffer, 0U, sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_BLOCK_WRITE(poolItem->ulongBuffer, 0U, sizeof(bitCapIntOcl) * 6U, bciArgs);
 
     const bitCapIntOcl largerPower = partPower > remainderPower ? partPower : remainderPower;
 
@@ -1561,7 +1603,7 @@ void QEngineCUDA::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCUD
     DISPATCH_BLOCK_WRITE(poolItem->ulongBuffer, 0U, sizeof(bitCapIntOcl), bciArgs);
 
     const size_t ngc3 = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
-    const size_t ngs3 = FixGroupSize(ngc, nrmGroupSize);
+    const size_t ngs3 = FixGroupSize(ngc3, nrmGroupSize);
 
     if (stateVec && !usingHostRam) {
         FreeStateVec();
@@ -3104,14 +3146,18 @@ void QEngineCUDA::SetAmplitude(const bitCapInt& perm, const complex& amp)
         ClearBuffer(stateBuffer, 0U, maxQPowerOcl);
     }
 
-    permutationAmp = amp;
+    clFinish();
 
     if (runningNorm != REAL1_DEFAULT_ARG) {
-        runningNorm += norm(amp) - norm(permutationAmp);
+        complex oldAmp;
+        DISPATCH_BLOCK_READ(stateBuffer, (bitCapIntOcl)perm, sizeof(complex), &oldAmp);
+        runningNorm += norm(amp) - norm(oldAmp);
     }
 
+    permutationAmp = amp;
+
     tryCuda("Failed to enqueue buffer write", [&] {
-        return cudaMemcpy((void*)((complex*)(stateBuffer.get()) + maxQPowerOcl), (void*)&permutationAmp,
+        return cudaMemcpy((void*)((complex*)(stateBuffer.get()) + (bitCapIntOcl)perm), (void*)&permutationAmp,
             sizeof(complex), cudaMemcpyHostToDevice);
     });
 }

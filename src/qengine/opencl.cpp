@@ -33,29 +33,28 @@ namespace Qrack {
 // These are commonly used emplace patterns, for OpenCL buffer I/O.
 #define DISPATCH_BLOCK_WRITE(waitVec, buff, offset, length, array)                                                     \
     tryOcl("Failed to write buffer",                                                                                   \
-        [&] { return queue.enqueueWriteBuffer(buff, CL_TRUE, offset, length, array, waitVec.get()); });                \
-    wait_refs.clear();
+        [&] { return queue.enqueueWriteBuffer(buff, CL_TRUE, offset, length, array, waitVec.get()); });
 
-#define DISPATCH_TEMP_WRITE(waitVec, buff, size, array, clEvent)                                                       \
-    tryOcl("Failed to write buffer",                                                                                   \
-        [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, waitVec.get(), &clEvent); });
+// The "ARGS" writes are only for buffers that no command in flight can use, (like those of GetFreePoolItem(),) so they
+// do not wait for the device to finish anything else.
+#define DISPATCH_BLOCK_ARGS_WRITE(buff, size, array)                                                                   \
+    tryOcl("Failed to write buffer", [&] { return queue.enqueueWriteBuffer(buff, CL_TRUE, 0U, size, array); });
 
-#define DISPATCH_LOC_WRITE(buff, size, array, clEvent)                                                                 \
+#define DISPATCH_TEMP_ARGS_WRITE(buff, size, array, clEvent)                                                           \
     tryOcl("Failed to enqueue buffer write",                                                                           \
         [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, nullptr, &clEvent); });
 
 // This does not block: "array" must outlive the write. If the caller doesn't wait before returning, then use
-// DISPATCH_BLOCK_WRITE() instead.
-#define DISPATCH_WRITE(waitVec, buff, size, array)                                                                     \
-    device_context->EmplaceEvent([&](cl::Event& event) {                                                               \
+// DISPATCH_BLOCK_ARGS_WRITE() instead.
+#define DISPATCH_ARGS_WRITE(buff, size, array)                                                                         \
+    EmplaceEvent([&](cl::Event& event) {                                                                               \
         tryOcl("Failed to enqueue buffer write",                                                                       \
-            [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, waitVec.get(), &event); });         \
+            [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, nullptr, &event); });               \
     });
 
 #define DISPATCH_BLOCK_READ(waitVec, buff, offset, length, array)                                                      \
     tryOcl("Failed to read buffer",                                                                                    \
-        [&] { return queue.enqueueReadBuffer(buff, CL_TRUE, offset, length, array, waitVec.get()); });                 \
-    wait_refs.clear();
+        [&] { return queue.enqueueReadBuffer(buff, CL_TRUE, offset, length, array, waitVec.get()); });
 
 #define WAIT_REAL1_SUM(buff, size, array, sumPtr)                                                                      \
     clFinish();                                                                                                        \
@@ -75,11 +74,10 @@ QEngineOCL::QEngineOCL(bitLenInt qBitCount, const bitCapInt& initState, qrack_ra
     : QEngine(qBitCount, rgp, doNorm, randomGlobalPhase, useHostMem, useHardwareRNG, norm_thresh)
     , didInit(false)
     , unlockHostMem(false)
-    , callbackError(CL_SUCCESS)
+    , dispatchError(CL_SUCCESS)
     , nrmGroupSize(0U)
     , totalOclAllocSize(0U)
     , deviceID(devID)
-    , wait_refs()
     , nrmArray(new real1[0], [](real1* r) { delete[] r; })
     , isSyncDispatch(getenv("QRACK_OCL_SYNC") != nullptr)
 {
@@ -150,7 +148,7 @@ void QEngineOCL::GetAmplitudePage(complex* pagePtr, bitCapIntOcl offset, bitCapI
         return par_for(0, length, [&](const bitCapIntOcl& lcv, const unsigned& cpu) { pagePtr[lcv] = ZERO_CMPLX; });
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec, *stateBuffer, sizeof(complex) * offset, sizeof(complex) * length, pagePtr);
 }
 
@@ -167,7 +165,7 @@ void QEngineOCL::SetAmplitudePage(const complex* pagePtr, bitCapIntOcl offset, b
         }
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_WRITE(waitVec, *stateBuffer, sizeof(complex) * offset, sizeof(complex) * length, pagePtr);
 
     runningNorm = REAL1_DEFAULT_ARG;
@@ -218,7 +216,7 @@ void QEngineOCL::SetAmplitudePage(
         return pageEngineOclPtr->UnlockSync();
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
 
     cl::Event copyEvent;
     tryOcl("Failed to enqueue buffer copy", [&] {
@@ -268,11 +266,10 @@ void QEngineOCL::ShuffleBuffers(QEnginePtr engine)
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ halfMaxQPower, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs, writeArgsEvent);
     writeArgsEvent.wait();
 
     const size_t ngc = FixWorkItemCount(halfMaxQPower, nrmGroupCount);
@@ -280,7 +277,6 @@ void QEngineOCL::ShuffleBuffers(QEnginePtr engine)
 
     engineOcl->clFinish();
     WaitCall(OCL_API_SHUFFLEBUFFERS, ngc, ngs, { stateBuffer, engineOcl->stateBuffer, poolItem->ulongBuffer });
-    // engineOcl->wait_refs.emplace_back(device_context->wait_events);
 
     runningNorm = REAL1_DEFAULT_ARG;
     engineOcl->runningNorm = REAL1_DEFAULT_ARG;
@@ -289,7 +285,7 @@ void QEngineOCL::ShuffleBuffers(QEnginePtr engine)
 void QEngineOCL::LockSync(cl_map_flags flags)
 {
     lockSyncFlags = flags;
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
 
     if (stateVec) {
         unlockHostMem = true;
@@ -299,7 +295,6 @@ void QEngineOCL::LockSync(cl_map_flags flags)
                 *stateBuffer, CL_TRUE, flags, 0U, sizeof(complex) * maxQPowerOcl, waitVec.get(), nullptr, &error);
             return error;
         });
-        wait_refs.clear();
     } else {
         unlockHostMem = false;
         stateVec = AllocStateVec(maxQPowerOcl, true);
@@ -311,14 +306,13 @@ void QEngineOCL::LockSync(cl_map_flags flags)
 
 void QEngineOCL::UnlockSync()
 {
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
 
     if (unlockHostMem) {
         cl::Event unmapEvent;
         tryOcl("Failed to unmap buffer",
             [&] { return queue.enqueueUnmapMemObject(*stateBuffer, stateVec.get(), waitVec.get(), &unmapEvent); });
         unmapEvent.wait();
-        wait_refs.clear();
     } else {
         if (lockSyncFlags & CL_MAP_WRITE) {
             DISPATCH_BLOCK_WRITE(waitVec, *stateBuffer, 0U, sizeof(complex) * maxQPowerOcl, stateVec.get())
@@ -329,31 +323,48 @@ void QEngineOCL::UnlockSync()
     lockSyncFlags = 0;
 }
 
+void QEngineOCL::RetireFront()
+{
+    if (in_flight.front().isWaitNeeded()) {
+        in_flight.front().event.wait();
+    }
+
+    const cl_int status = in_flight.front().status();
+    if ((status < 0) && (dispatchError == CL_SUCCESS)) {
+        dispatchError = status;
+    }
+
+    SubtractAlloc(in_flight.front().deallocSize);
+    in_flight.pop_front();
+
+    // Pool items correspond to kernels in flight by position, so they must always advance together.
+    if (poolItems.size() > 1U) {
+        rotate(poolItems.begin(), poolItems.begin() + 1, poolItems.end());
+    }
+}
+
 void QEngineOCL::clFinish(bool doHard)
 {
-    if (!device_context) {
-        return;
-    }
+    clDump();
 
-    checkCallbackError();
-
-    while (wait_queue_items.size() > 1) {
-        device_context->WaitOnAllEvents();
-        PopQueue(true);
-        checkCallbackError();
-    }
-
-    if (doHard) {
+    if (doHard && device_context) {
         cl_int error = queue.finish();
         if (error != CL_SUCCESS) {
             throw std::runtime_error("Failed to finish queue, error code: " + std::to_string(error));
         }
-    } else {
-        device_context->WaitOnAllEvents();
-        checkCallbackError();
+    }
+}
+
+void QEngineOCL::DrainInFlight()
+{
+    if (!wait_events.empty()) {
+        cl::Event::waitForEvents(wait_events);
+        wait_events.clear();
     }
 
-    wait_refs.clear();
+    while (!in_flight.empty()) {
+        RetireFront();
+    }
 }
 
 void QEngineOCL::clDump()
@@ -362,47 +373,20 @@ void QEngineOCL::clDump()
         return;
     }
 
-    checkCallbackError();
-
-    while (wait_queue_items.size() > 1) {
-        device_context->WaitOnAllEvents();
-        PopQueue(false);
-        checkCallbackError();
-    }
-
-    device_context->WaitOnAllEvents();
-    checkCallbackError();
-
-    wait_refs.clear();
+    // Kernels in flight can't be recalled from the device, so "dumping" them is the same as finishing them.
+    DrainInFlight();
+    checkDispatchError();
 }
 
 PoolItemPtr QEngineOCL::GetFreePoolItem()
 {
-    std::lock_guard<std::mutex> lock(queue_mutex);
+    checkDispatchError();
 
-    checkCallbackError();
-
-    while (wait_queue_items.size() >= poolItems.size()) {
+    while (in_flight.size() >= poolItems.size()) {
         poolItems.push_back(std::make_shared<PoolItem>(context));
     }
 
-    return poolItems[wait_queue_items.size()];
-}
-
-EventVecPtr QEngineOCL::ResetWaitEvents(bool waitQueue)
-{
-    if (waitQueue) {
-        while (wait_queue_items.size() > 1) {
-            device_context->WaitOnAllEvents();
-            PopQueue(true);
-            checkCallbackError();
-        }
-    }
-    EventVecPtr waitVec = device_context->ResetWaitEvents();
-    if (waitVec->size()) {
-        wait_refs.emplace_back(waitVec);
-    }
-    return wait_refs.empty() ? std::make_shared<EventVec>() : wait_refs.back();
+    return poolItems[in_flight.size()];
 }
 
 void QEngineOCL::WaitCall(
@@ -412,123 +396,61 @@ void QEngineOCL::WaitCall(
     clFinish();
 }
 
-void CL_CALLBACK _PopQueue(cl_event event, cl_int type, void* user_data) { ((QEngineOCL*)user_data)->PopQueue(true); }
-
-void QEngineOCL::PopQueue(bool isDispatch)
+void QEngineOCL::QueueCall(OCLAPI api_call, size_t workItemCount, size_t localGroupSize, std::vector<BufferPtr> args,
+    size_t localBuffSize, size_t deallocSize)
 {
-    // For lock_guard scope
+    if (localBuffSize > device_context->GetLocalSize()) {
+        throw bad_alloc("Local memory limits exceeded in QEngineOCL::QueueCall()");
+    }
+
+    // Release the resources of whatever has already finished. Only block if the device is far behind.
+    while (!in_flight.empty() && ((in_flight.size() >= QRACK_OCL_MAX_IN_FLIGHT) || !in_flight.front().isWaitNeeded())) {
+        RetireFront();
+    }
+    checkDispatchError();
+
+    cl::Event kernelEvent;
+    // For scope of the kernel reservation:
     if (true) {
-        std::lock_guard<std::mutex> lock(queue_mutex);
+        // We have to reserve the kernel, because its argument hooks are unique. The same kernel therefore can't be used
+        // by other QEngineOCL instances, until we're done queueing it.
+        OCLDeviceCall ocl = device_context->Reserve(api_call);
 
-        if (poolItems.size()) {
-            poolItems.front()->probArray = nullptr;
-            poolItems.front()->angleArray = nullptr;
-
-            if (poolItems.size() > 1) {
-                rotate(poolItems.begin(), poolItems.begin() + 1, poolItems.end());
-            }
+        // Load the arguments.
+        for (unsigned int i = 0U; i < args.size(); ++i) {
+            ocl.call.setArg(i, *args[i]);
         }
 
-        if (wait_queue_items.empty()) {
-            return;
+        // For all of our kernels, if a local memory buffer is used, there is always only one, as the last argument.
+        if (localBuffSize) {
+            ocl.call.setArg(args.size(), cl::Local(localBuffSize));
         }
 
-        SubtractAlloc(wait_queue_items.front().deallocSize);
-        wait_queue_items.pop_front();
+        // Submit immediately, whether or not previous commands are done. The device can then start this kernel as soon
+        // as its dependencies finish, without any host latency.
+        const EventVecPtr waitVec = GetWaitEvents();
+        tryOcl("Failed to enqueue kernel", [&] {
+            return queue.enqueueNDRangeKernel(ocl.call, cl::NullRange, // kernel, offset
+                cl::NDRange(workItemCount), // global number of work items
+                cl::NDRange(localGroupSize), // local number (per group)
+                waitVec.get(), // vector of events to wait for
+                &kernelEvent); // handle to wait for the kernel
+        });
     }
 
-    if (callbackError != CL_SUCCESS) {
-        wait_queue_items.clear();
-        wait_refs.clear();
+    // The kernel depends on every previous command of this engine, so to wait for it is to wait for all of them.
+    wait_events.clear();
+    wait_events.push_back(kernelEvent);
+    in_flight.emplace_back(kernelEvent, args, deallocSize);
 
-        return;
+    tryOcl("Failed to flush queue", [&] { return queue.flush(); });
+
+#if ENABLE_ENV_VARS
+    // QRACK_OCL_SYNC=1: finish every kernel before returning.
+    if (isSyncDispatch) {
+        clFinish();
     }
-
-    if (isDispatch) {
-        DispatchQueue();
-    }
-}
-
-void QEngineOCL::DispatchQueue()
-{
-    QueueItem item;
-
-    if (true) {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-
-        if (wait_queue_items.empty()) {
-            return;
-        }
-
-        item = wait_queue_items.front();
-
-        while (item.isSetDoNorm || item.isSetRunningNorm) {
-            if (item.isSetDoNorm) {
-                doNormalize = item.doNorm;
-            }
-            if (item.isSetRunningNorm) {
-                runningNorm = item.runningNorm;
-            }
-
-            wait_queue_items.pop_front();
-
-            // Pool items correspond to queue items by position, so they must always advance together.
-            if (poolItems.size() > 1U) {
-                rotate(poolItems.begin(), poolItems.begin() + 1, poolItems.end());
-            }
-
-            if (wait_queue_items.empty()) {
-                return;
-            }
-
-            item = wait_queue_items.front();
-        }
-    }
-
-    std::vector<BufferPtr> args = item.buffers;
-
-    // We have to reserve the kernel, because its argument hooks are unique. The same kernel therefore can't be used by
-    // other QEngineOCL instances, until we're done queueing it.
-    OCLDeviceCall ocl = device_context->Reserve(item.api_call);
-
-    // Load the arguments.
-    for (unsigned int i = 0U; i < args.size(); ++i) {
-        ocl.call.setArg(i, *args[i]);
-    }
-
-    // For all of our kernels, if a local memory buffer is used, there is always only one, as the last argument.
-    if (item.localBuffSize) {
-        ocl.call.setArg(args.size(), cl::Local(item.localBuffSize));
-    }
-
-    // Dispatch the primary kernel, to apply the gate.
-    EventVecPtr kernelWaitVec = ResetWaitEvents(false);
-    cl_int error = CL_SUCCESS;
-    device_context->EmplaceEvent([&](cl::Event& event) {
-        event.setCallback(CL_COMPLETE, _PopQueue, this);
-        error = queue.enqueueNDRangeKernel(ocl.call, cl::NullRange, // kernel, offset
-            cl::NDRange(item.workItemCount), // global number of work items
-            cl::NDRange(item.localGroupSize), // local number (per group)
-            kernelWaitVec.get(), // vector of events to wait for
-            &event); // handle to wait for the kernel
-    });
-    if (error != CL_SUCCESS) {
-        // We're fatally blocked, since we can't make any blocking calls like clFinish() in a callback.
-        callbackError = error;
-        wait_queue_items.clear();
-        wait_refs.clear();
-
-        return;
-    }
-    error = queue.flush();
-    if (error != CL_SUCCESS) {
-        // We're fatally blocked, since we can't make any blocking calls like clFinish() in a callback.
-        callbackError = error;
-        wait_queue_items.clear();
-        wait_refs.clear();
-
-        return;
-    }
+#endif
 }
 
 void QEngineOCL::SetDeviceList(std::vector<int64_t> dIDs)
@@ -647,9 +569,8 @@ void QEngineOCL::SetDevice(int64_t dID)
         } else if (copyVec) {
             tryOcl("Failed to write buffer", [&] {
                 return queue.enqueueWriteBuffer(
-                    *stateBuffer, CL_TRUE, 0U, sizeof(complex) * maxQPowerOcl, copyVec.get(), ResetWaitEvents().get());
+                    *stateBuffer, CL_TRUE, 0U, sizeof(complex) * maxQPowerOcl, copyVec.get(), GetWaitEvents().get());
             });
-            wait_refs.clear();
             copyVec.reset();
         } else {
             ClearBuffer(stateBuffer, 0U, maxQPowerOcl);
@@ -696,8 +617,8 @@ void QEngineOCL::SetPermutation(const bitCapInt& perm, const complex& phaseFac)
         permutationAmp = phaseFac;
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
-    device_context->EmplaceEvent([&](cl::Event& event) {
+    EventVecPtr waitVec = GetWaitEvents();
+    EmplaceEvent([&](cl::Event& event) {
         tryOcl("Failed to enqueue buffer write", [&] {
             return queue.enqueueWriteBuffer(*stateBuffer, CL_FALSE, sizeof(complex) * (bitCapIntOcl)perm,
                 sizeof(complex), &permutationAmp, waitVec.get(), &event);
@@ -802,13 +723,10 @@ void QEngineOCL::PhaseRootNMask(bitLenInt n, const bitCapInt& mask)
         0U, 0U };
     PoolItemPtr poolItem = GetFreePoolItem();
 
-    EventVecPtr waitVec = ResetWaitEvents();
-
     cl::Event writeIntArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 4U, bciArgs, writeIntArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 4U, bciArgs, writeIntArgsEvent);
 
     writeIntArgsEvent.wait();
-    wait_refs.clear();
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -849,9 +767,6 @@ void QEngineOCL::Apply2x2(bitCapIntOcl offset1, bitCapIntOcl offset2, const comp
     doCalcNorm &= doApplyNorm || (runningNorm <= ZERO_R1);
     doApplyNorm &= (runningNorm != ONE_R1);
 
-    // We grab the wait event queue. We will replace it with three new asynchronous events, to wait for.
-    EventVecPtr waitVec = ResetWaitEvents();
-
     PoolItemPtr poolItem = GetFreePoolItem();
 
     // Arguments are concatenated into buffers by primitive type, such as integer or complex number.
@@ -889,7 +804,7 @@ void QEngineOCL::Apply2x2(bitCapIntOcl offset1, bitCapIntOcl offset2, const comp
         bciArgs[4] = qPowersSorted[1] - 1U;
     }
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * bciArgsSize, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * bciArgsSize, bciArgs, writeArgsEvent);
 
     // Load the 2x2 complex matrix and the normalization factor into the complex arguments buffer.
     complex cmplx[CMPLX_NORM_LEN];
@@ -902,7 +817,7 @@ void QEngineOCL::Apply2x2(bitCapIntOcl offset1, bitCapIntOcl offset2, const comp
     BufferPtr locCmplxBuffer;
     cl::Event writeGateEvent;
     if (!isXGate && !isZGate) {
-        DISPATCH_TEMP_WRITE(waitVec, *(poolItem->cmplxBuffer), sizeof(complex) * CMPLX_NORM_LEN, cmplx, writeGateEvent);
+        DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), sizeof(complex) * CMPLX_NORM_LEN, cmplx, writeGateEvent);
     }
 
     // Load a buffer with the powers of 2 of each bit index involved in the operation.
@@ -911,11 +826,11 @@ void QEngineOCL::Apply2x2(bitCapIntOcl offset1, bitCapIntOcl offset2, const comp
     if (bitCount > 2) {
         locPowersBuffer = MakeBuffer(CL_MEM_READ_ONLY, sizeof(bitCapIntOcl) * bitCount);
         if (sizeof(bitCapInt) == sizeof(bitCapIntOcl)) {
-            DISPATCH_TEMP_WRITE(
-                waitVec, *locPowersBuffer, sizeof(bitCapIntOcl) * bitCount, qPowersSorted, writeControlsEvent);
+            DISPATCH_TEMP_ARGS_WRITE(
+                *locPowersBuffer, sizeof(bitCapIntOcl) * bitCount, qPowersSorted, writeControlsEvent);
         } else {
-            DISPATCH_TEMP_WRITE(
-                waitVec, *locPowersBuffer, sizeof(bitCapIntOcl) * bitCount, qPowersSorted, writeControlsEvent);
+            DISPATCH_TEMP_ARGS_WRITE(
+                *locPowersBuffer, sizeof(bitCapIntOcl) * bitCount, qPowersSorted, writeControlsEvent);
         }
     }
 
@@ -1003,7 +918,6 @@ void QEngineOCL::Apply2x2(bitCapIntOcl offset1, bitCapIntOcl offset2, const comp
     if (bitCount > 2) {
         writeControlsEvent.wait();
     }
-    wait_refs.clear();
 
     if (isXGate || isZGate) {
         QueueCall(api_call, ngc, ngs, { stateBuffer, poolItem->ulongBuffer });
@@ -1051,13 +965,12 @@ void QEngineOCL::BitMask(bitCapIntOcl mask, OCLAPI api_call, real1_f phase)
 
     bitCapIntOcl otherMask = (maxQPowerOcl - 1U) ^ mask;
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ maxQPowerOcl, mask, otherMask, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs, writeArgsEvent);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -1067,13 +980,12 @@ void QEngineOCL::BitMask(bitCapIntOcl mask, OCLAPI api_call, real1_f phase)
         const complex phaseFac = std::polar(ONE_R1, (real1)(phase / 2));
         const complex cmplxArray[2]{ phaseFac, ONE_CMPLX / phaseFac };
         cl::Event writePhaseEvent;
-        DISPATCH_TEMP_WRITE(waitVec, *(poolItem->cmplxBuffer), 2U * sizeof(complex), cmplxArray, writePhaseEvent);
+        DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), 2U * sizeof(complex), cmplxArray, writePhaseEvent);
         writePhaseEvent.wait();
     }
 
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
-    wait_refs.clear();
 
     if (isPhaseParity) {
         QueueCall(api_call, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, poolItem->cmplxBuffer });
@@ -1098,8 +1010,6 @@ void QEngineOCL::UniformlyControlledSingleBit(const std::vector<bitLenInt>& cont
 
     ThrowIfQbIdArrayIsBad(controls, qubitCount, "QEngineOCL::UniformlyControlledSingleBit control is out-of-bounds!");
 
-    // We grab the wait event queue. We will replace it with three new asynchronous events, to wait for.
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     // Arguments are concatenated into buffers by primitive type, such as integer or complex number.
@@ -1108,18 +1018,18 @@ void QEngineOCL::UniformlyControlledSingleBit(const std::vector<bitLenInt>& cont
     const bitCapIntOcl maxI = maxQPowerOcl >> 1U;
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ maxI, pow2Ocl(qubitIndex), (bitCapIntOcl)controls.size(),
         (bitCapIntOcl)mtrxSkipPowers.size(), (bitCapIntOcl)mtrxSkipValueMask, 0U, 0U, 0U, 0U, 0U };
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs);
 
     BufferPtr nrmInBuffer = MakeBuffer(CL_MEM_READ_ONLY, sizeof(real1));
     const real1 nrm = (runningNorm > ZERO_R1) ? ONE_R1 / (real1)sqrt(runningNorm) : ONE_R1;
-    DISPATCH_WRITE(waitVec, *nrmInBuffer, sizeof(real1), &nrm);
+    DISPATCH_ARGS_WRITE(*nrmInBuffer, sizeof(real1), &nrm);
 
     const size_t sizeDiff = sizeof(complex) * pow2Ocl(controls.size() + mtrxSkipPowers.size()) << 2U;
     AddAlloc(sizeDiff);
     BufferPtr uniformBuffer = MakeBuffer(CL_MEM_READ_ONLY, sizeDiff);
 
-    DISPATCH_WRITE(
-        waitVec, *uniformBuffer, sizeof(complex) * pow2Ocl(controls.size() + mtrxSkipPowers.size()) << 2U, mtrxs);
+    DISPATCH_ARGS_WRITE(
+        *uniformBuffer, sizeof(complex) * pow2Ocl(controls.size() + mtrxSkipPowers.size()) << 2U, mtrxs);
 
     std::unique_ptr<bitCapIntOcl[]> qPowers(new bitCapIntOcl[controls.size() + mtrxSkipPowers.size()]);
     std::transform(controls.begin(), controls.end(), qPowers.get(), pow2Ocl);
@@ -1136,7 +1046,7 @@ void QEngineOCL::UniformlyControlledSingleBit(const std::vector<bitLenInt>& cont
     BufferPtr powersBuffer = MakeBuffer(CL_MEM_READ_ONLY, powBuffSize);
 
     // Load a buffer with the powers of 2 of each bit index involved in the operation.
-    DISPATCH_WRITE(waitVec, *powersBuffer, powBuffSize, qPowers.get());
+    DISPATCH_ARGS_WRITE(*powersBuffer, powBuffSize, qPowers.get());
 
     // We call the kernel, with global buffers and one local buffer.
     WaitCall(OCL_API_UNIFORMLYCONTROLLED, ngc, ngs,
@@ -1164,12 +1074,11 @@ void QEngineOCL::UniformParityRZ(const bitCapInt& mask, real1_f angle)
     const complex phaseFacs[3]{ complex(cosine, sine), complex(cosine, -sine),
         (runningNorm > ZERO_R1) ? ONE_R1 / (real1)sqrt(runningNorm) : ONE_R1 };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent, writeNormEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 1U, bciArgs, writeArgsEvent);
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->cmplxBuffer), sizeof(complex) * 3, &phaseFacs, writeNormEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 1U, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), sizeof(complex) * 3, &phaseFacs, writeNormEvent);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -1177,7 +1086,6 @@ void QEngineOCL::UniformParityRZ(const bitCapInt& mask, real1_f angle)
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
     writeNormEvent.wait();
-    wait_refs.clear();
 
     QueueCall((abs(ONE_R1 - runningNorm) <= FP_NORM_EPSILON) ? OCL_API_UNIFORMPARITYRZ : OCL_API_UNIFORMPARITYRZ_NORM,
         ngc, ngs, { stateBuffer, poolItem->ulongBuffer, poolItem->cmplxBuffer });
@@ -1215,12 +1123,11 @@ void QEngineOCL::CUniformParityRZ(const std::vector<bitLenInt>& controls, const 
     const real1 sine = (real1)sin(angle);
     const complex phaseFacs[2]{ complex(cosine, sine), complex(cosine, -sine) };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent, writeNormEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs, writeArgsEvent);
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->cmplxBuffer), sizeof(complex) << 1U, &phaseFacs, writeNormEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), sizeof(complex) << 1U, &phaseFacs, writeNormEvent);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -1228,7 +1135,6 @@ void QEngineOCL::CUniformParityRZ(const std::vector<bitLenInt>& controls, const 
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
     writeNormEvent.wait();
-    wait_refs.clear();
 
     QueueCall(OCL_API_CUNIFORMPARITYRZ, ngc, ngs,
         { stateBuffer, poolItem->ulongBuffer, poolItem->cmplxBuffer, controlBuffer });
@@ -1239,13 +1145,12 @@ void QEngineOCL::ApplyMx(OCLAPI api_call, const bitCapIntOcl* bciArgs, const com
 {
     CHECK_ZERO_SKIP();
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent, writeNormEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs, writeArgsEvent);
     BufferPtr locCmplxBuffer = MakeBuffer(CL_MEM_READ_ONLY, sizeof(complex));
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->cmplxBuffer), sizeof(complex), &nrm, writeNormEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), sizeof(complex), &nrm, writeNormEvent);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -1253,7 +1158,6 @@ void QEngineOCL::ApplyMx(OCLAPI api_call, const bitCapIntOcl* bciArgs, const com
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
     writeNormEvent.wait();
-    wait_refs.clear();
 
     QueueCall(api_call, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, poolItem->cmplxBuffer });
     QueueSetRunningNorm(ONE_R1_F);
@@ -1305,7 +1209,7 @@ void QEngineOCL::Compose(OCLAPI apiCall, const bitCapIntOcl* bciArgs, QEngineOCL
         if (device_context->context_id != toCopy->device_context->context_id) {
             toCopy->LockSync(CL_MAP_READ);
 
-            EventVecPtr waitVec = ResetWaitEvents();
+            EventVecPtr waitVec = GetWaitEvents();
             DISPATCH_BLOCK_WRITE(waitVec, *stateBuffer, 0U, sizeof(complex) * maxQPowerOcl, toCopy->stateVec.get());
 
             return toCopy->UnlockSync();
@@ -1349,10 +1253,9 @@ void QEngineOCL::Compose(OCLAPI apiCall, const bitCapIntOcl* bciArgs, QEngineOCL
     }
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    EventVecPtr waitVec = ResetWaitEvents();
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 7, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 7, bciArgs, writeArgsEvent);
 
     AddAlloc(sizeof(complex) * nMaxQPower);
 
@@ -1362,15 +1265,17 @@ void QEngineOCL::Compose(OCLAPI apiCall, const bitCapIntOcl* bciArgs, QEngineOCL
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
 
     writeArgsEvent.wait();
-    wait_refs.clear();
 
     std::shared_ptr<complex> nStateVec = AllocStateVec(maxQPowerOcl);
     BufferPtr nStateBuffer = MakeStateVecBuffer(nStateVec);
 
-    toCopy->clFinish();
+    // Depend on whatever is still in flight for toCopy, (which might be on another queue, so that has to be flushed)...
+    tryOcl("Failed to flush queue", [&] { return toCopy->queue.flush(); });
+    wait_events.insert(wait_events.end(), toCopy->wait_events.begin(), toCopy->wait_events.end());
 
     QueueCall(apiCall, ngc, ngs, { stateBuffer, toCopy->stateBuffer, poolItem->ulongBuffer, nStateBuffer });
-    toCopy->wait_refs.emplace_back(device_context->wait_events);
+    // ...and toCopy can't modify or free its state before this kernel is done.
+    toCopy->wait_events.insert(toCopy->wait_events.end(), wait_events.begin(), wait_events.end());
 
     stateVec = nStateVec;
     ResetStateBuffer(nStateBuffer);
@@ -1421,6 +1326,46 @@ bitLenInt QEngineOCL::Compose(QEngineOCLPtr toCopy, bitLenInt start)
     Compose(OCL_API_COMPOSE_MID, bciArgs, toCopy);
 
     return result;
+}
+
+void QEngineOCL::PhaseReference(bitLenInt start, bitLenInt length, bitCapIntOcl& refRemainder, bitCapIntOcl& refPart)
+{
+    const size_t maxNgc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
+    BufferPtr normsBuffer = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * maxNgc);
+    BufferPtr permsBuffer = MakeBuffer(CL_MEM_READ_WRITE, sizeof(bitCapIntOcl) * maxNgc);
+    std::unique_ptr<real1[]> maxNorms(new real1[maxNgc]);
+    std::unique_ptr<bitCapIntOcl[]> maxPerms(new bitCapIntOcl[maxNgc]);
+
+    const auto maxNorm = [&](bitCapIntOcl maxI, bitCapIntOcl offset, bitLenInt shift, real1 cap, real1& best) {
+        const bitCapIntOcl bciArgs[3U]{ maxI, offset, shift };
+        PoolItemPtr poolItem = GetFreePoolItem();
+        DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3U, bciArgs);
+        DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->realBuffer), sizeof(real1), &cap);
+
+        const size_t ngc = FixWorkItemCount(maxI, nrmGroupCount);
+        const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
+        QueueCall(OCL_API_MAXNORM, ngc, ngs,
+            { stateBuffer, poolItem->ulongBuffer, poolItem->realBuffer, normsBuffer, permsBuffer });
+        EventVecPtr waitVec = GetWaitEvents();
+        DISPATCH_BLOCK_READ(waitVec, *normsBuffer, 0U, sizeof(real1) * ngc, maxNorms.get());
+        DISPATCH_BLOCK_READ(waitVec, *permsBuffer, 0U, sizeof(bitCapIntOcl) * ngc, maxPerms.get());
+
+        best = ZERO_R1;
+        bitCapIntOcl bestPerm = 0U;
+        for (size_t i = 0U; i < ngc; ++i) {
+            if ((maxNorms[i] > best) || ((maxNorms[i] == best) && (maxPerms[i] < bestPerm))) {
+                best = maxNorms[i];
+                bestPerm = maxPerms[i];
+            }
+        }
+
+        return bestPerm;
+    };
+
+    real1 best;
+    const bitCapIntOcl partMask = (pow2Ocl(length) - 1U) << start;
+    refRemainder = maxNorm(maxQPowerOcl, 0U, 0U, (real1)65504.0f, best) & ~partMask;
+    refPart = maxNorm(pow2Ocl(length), refRemainder, start, best * PHASE_REFERENCE_RATIO, best) << start;
 }
 
 void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLPtr destination)
@@ -1485,15 +1430,14 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
     const bitCapIntOcl remainderPower = pow2Ocl(nLength);
     const bitCapIntOcl oMaxQPower = maxQPowerOcl;
     bitCapIntOcl bciArgs[BCI_ARG_LEN]{ partPower, remainderPower, start, length, 0U, 0U, 0U, 0U, 0U, 0U };
+    PhaseReference(start, length, bciArgs[4U], bciArgs[5U]);
 
     const size_t remainderDiff = 2 * sizeof(real1) * remainderPower;
     AddAlloc(remainderDiff);
 
     // The "remainder" bits will always be maintained.
     BufferPtr probBuffer1 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * remainderPower);
-    ClearBuffer(probBuffer1, 0U, remainderPower >> 1U);
     BufferPtr angleBuffer1 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * remainderPower);
-    ClearBuffer(angleBuffer1, 0U, remainderPower >> 1U);
 
     // The removed "part" is only necessary for Decompose.
     BufferPtr probBuffer2, angleBuffer2;
@@ -1501,14 +1445,11 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
     if (destination) {
         AddAlloc(2 * sizeof(real1) * partPower);
         probBuffer2 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * partPower);
-        ClearBuffer(probBuffer2, 0U, partPower >> 1U);
         angleBuffer2 = MakeBuffer(CL_MEM_READ_WRITE, sizeof(real1) * partPower);
-        ClearBuffer(angleBuffer2, 0U, partPower >> 1U);
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 6U, bciArgs);
 
     const bitCapIntOcl largerPower = partPower > remainderPower ? partPower : remainderPower;
 
@@ -1532,8 +1473,7 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
         destination->clFinish();
 
         poolItem = GetFreePoolItem();
-        EventVecPtr waitVec2 = ResetWaitEvents();
-        DISPATCH_BLOCK_WRITE(waitVec2, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl), bciArgs);
+        DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
 
         const size_t ngc2 = FixWorkItemCount(partPower, nrmGroupCount);
         const size_t ngs2 = FixGroupSize(ngc2, nrmGroupSize);
@@ -1573,11 +1513,10 @@ void QEngineOCL::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLP
     // If we either Decompose or Dispose, calculate the state of the bit system that remains.
     bciArgs[0] = maxQPowerOcl;
     poolItem = GetFreePoolItem();
-    EventVecPtr waitVec3 = ResetWaitEvents();
-    DISPATCH_BLOCK_WRITE(waitVec3, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl), bciArgs);
+    DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
 
     const size_t ngc3 = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
-    const size_t ngs3 = FixGroupSize(ngc, nrmGroupSize);
+    const size_t ngs3 = FixGroupSize(ngc3, nrmGroupSize);
 
     if (stateVec && !usingHostRam) {
         FreeStateVec();
@@ -1630,7 +1569,6 @@ void QEngineOCL::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dis
         NormalizeState();
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     const bitLenInt nLength = qubitCount - length;
@@ -1641,7 +1579,7 @@ void QEngineOCL::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dis
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ remainderPower, length, skipMask, disposedRes, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     SetQubitCount(nLength);
 
@@ -1683,14 +1621,13 @@ real1_f QEngineOCL::DisposeState(const std::vector<bitLenInt>& bits, const compl
     BufferPtr offsetBuffer =
         MakeBuffer(CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY, sizeof(bitCapIntOcl) * offsets.size(), offsets.data());
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     const size_t sizeDiff = sizeof(complex) * maxQPowerOcl;
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ pow2Ocl(nLength), (bitCapIntOcl)bits.size(), (bitCapIntOcl)amps.size(), 0U,
         0U, 0U, 0U, 0U, 0U, 0U };
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     SetQubitCount(nLength);
 
@@ -1746,11 +1683,10 @@ real1_f QEngineOCL::Probx(OCLAPI api_call, const bitCapIntOcl* bciArgs)
         return ZERO_R1_F;
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs, writeArgsEvent);
 
     const bitCapIntOcl maxI = bciArgs[0];
     const size_t ngc = FixWorkItemCount(maxI, nrmGroupCount);
@@ -1852,10 +1788,9 @@ void QEngineOCL::ProbRegAll(bitLenInt start, bitLenInt length, real1* probsArray
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ lengthPower, maxJ, start, length, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     AddAlloc(sizeof(real1) * lengthPower);
     BufferPtr probsBuffer = MakeBuffer(CL_MEM_WRITE_ONLY, sizeof(real1) * lengthPower);
@@ -1865,7 +1800,7 @@ void QEngineOCL::ProbRegAll(bitLenInt start, bitLenInt length, real1* probsArray
 
     QueueCall(OCL_API_PROBREGALL, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, probsBuffer });
 
-    EventVecPtr waitVec2 = ResetWaitEvents();
+    EventVecPtr waitVec2 = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec2, *probsBuffer, 0U, sizeof(real1) * lengthPower, probsArray);
 
     probsBuffer.reset();
@@ -1900,10 +1835,9 @@ real1_f QEngineOCL::ProbMask(const bitCapInt& mask, const bitCapInt& permutation
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ maxQPowerOcl >> length, (bitCapIntOcl)mask, (bitCapIntOcl)permutation,
         length, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     std::unique_ptr<bitCapIntOcl[]> skipPowers(new bitCapIntOcl[length]);
     std::copy(skipPowersVec.begin(), skipPowersVec.end(), skipPowers.get());
@@ -1970,10 +1904,9 @@ void QEngineOCL::ProbMaskAll(const bitCapInt& mask, real1* probsArray)
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ lengthPower, maxJ, length, skipLength, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
 
     size_t sizeDiff = sizeof(real1) * lengthPower + sizeof(bitCapIntOcl) * length + sizeof(bitCapIntOcl) * skipLength;
     AddAlloc(sizeDiff);
@@ -1998,7 +1931,7 @@ void QEngineOCL::ProbMaskAll(const bitCapInt& mask, real1* probsArray)
     QueueCall(OCL_API_PROBMASKALL, ngc, ngs,
         { stateBuffer, poolItem->ulongBuffer, probsBuffer, qPowersBuffer, qSkipPowersBuffer });
 
-    EventVecPtr waitVec2 = ResetWaitEvents();
+    EventVecPtr waitVec2 = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec2, *probsBuffer, 0U, sizeof(real1) * lengthPower, probsArray);
 
     probsBuffer.reset();
@@ -2077,14 +2010,13 @@ real1_f QEngineOCL::ExpectationBitsAll(const std::vector<bitLenInt>& bits, const
     std::unique_ptr<bitCapIntOcl[]> bitPowers(new bitCapIntOcl[bits.size()]);
     std::transform(bits.begin(), bits.end(), bitPowers.get(), pow2Ocl);
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     BufferPtr bitMapBuffer = MakeBuffer(CL_MEM_READ_ONLY, sizeof(bitCapIntOcl) * bits.size());
-    DISPATCH_WRITE(waitVec, *bitMapBuffer, sizeof(bitCapIntOcl) * bits.size(), bitPowers.get());
+    DISPATCH_ARGS_WRITE(*bitMapBuffer, sizeof(bitCapIntOcl) * bits.size(), bitPowers.get());
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ maxQPowerOcl, (bitCapIntOcl)bits.size(), (bitCapIntOcl)offset, 0U, 0U, 0U,
         0U, 0U, 0U, 0U };
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 3, bciArgs);
 
     const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -2137,7 +2069,7 @@ void QEngineOCL::CArithmeticCall(OCLAPI api_call, const bitCapIntOcl (&bciArgs)[
     }
     AddAlloc(sizeDiff);
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
 
     // Allocate a temporary nStateVec, or use the one supplied.
     std::shared_ptr<complex> nStateVec = AllocStateVec(maxQPowerOcl);
@@ -2151,7 +2083,7 @@ void QEngineOCL::CArithmeticCall(OCLAPI api_call, const bitCapIntOcl (&bciArgs)[
     nStateBuffer = MakeStateVecBuffer(nStateVec);
 
     if (controlLen) {
-        device_context->EmplaceEvent([&](cl::Event& event) {
+        EmplaceEvent([&](cl::Event& event) {
             tryOcl("Failed to enqueue buffer copy", [&] {
                 return queue.enqueueCopyBuffer(
                     *stateBuffer, *nStateBuffer, 0U, 0U, sizeof(complex) * maxQPowerOcl, waitVec.get(), &event);
@@ -2162,7 +2094,7 @@ void QEngineOCL::CArithmeticCall(OCLAPI api_call, const bitCapIntOcl (&bciArgs)[
     }
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) * BCI_ARG_LEN, bciArgs);
+    DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * BCI_ARG_LEN, bciArgs);
 
     const bitCapIntOcl maxI = bciArgs[0];
     const size_t ngc = FixWorkItemCount(maxI, nrmGroupCount);
@@ -2610,15 +2542,13 @@ void QEngineOCL::FullAdx(
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ (bitCapIntOcl)(maxQPowerOcl >> (bitCapIntOcl)2U), pow2Ocl(inputBit1),
         pow2Ocl(inputBit2), pow2Ocl(carryInSumOut), pow2Ocl(carryOut), 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs, writeArgsEvent);
 
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
-    wait_refs.clear();
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -2726,8 +2656,6 @@ void QEngineOCL::xMULx(OCLAPI api_call, const bitCapIntOcl* bciArgs, BufferPtr c
 {
     CHECK_ZERO_SKIP();
 
-    EventVecPtr waitVec = ResetWaitEvents();
-
     /* Allocate a temporary nStateVec, or use the one supplied. */
     std::shared_ptr<complex> nStateVec = AllocStateVec(maxQPowerOcl);
     BufferPtr nStateBuffer = MakeStateVecBuffer(nStateVec);
@@ -2735,7 +2663,7 @@ void QEngineOCL::xMULx(OCLAPI api_call, const bitCapIntOcl* bciArgs, BufferPtr c
     ClearBuffer(nStateBuffer, 0U, maxQPowerOcl);
 
     PoolItemPtr poolItem = GetFreePoolItem();
-    DISPATCH_BLOCK_WRITE(waitVec, *(poolItem->ulongBuffer), 0U, sizeof(bitCapIntOcl) * 10U, bciArgs);
+    DISPATCH_BLOCK_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 10U, bciArgs);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -2994,18 +2922,16 @@ void QEngineOCL::PhaseFlipX(OCLAPI api_call, const bitCapIntOcl* bciArgs)
 {
     CHECK_ZERO_SKIP();
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
     cl::Event writeArgsEvent;
-    DISPATCH_TEMP_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) * 5, bciArgs, writeArgsEvent);
 
     const size_t ngc = FixWorkItemCount(bciArgs[0], nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
 
     // Wait for buffer write from limited lifetime objects
     writeArgsEvent.wait();
-    wait_refs.clear();
 
     QueueCall(api_call, ngc, ngs, { stateBuffer, poolItem->ulongBuffer });
 }
@@ -3048,7 +2974,7 @@ void QEngineOCL::SetQuantumState(const complex* inputState)
         ReinitBuffer();
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_WRITE(waitVec, *stateBuffer, 0U, sizeof(complex) * maxQPowerOcl, inputState);
 
     UpdateRunningNorm();
@@ -3100,7 +3026,7 @@ bitCapInt QEngineOCL::MAll()
     bitCapIntOcl lastNonzero = maxQPowerOcl - 1U;
     bitCapIntOcl perm = 0U;
     std::unique_ptr<complex[]> amp(new complex[maxQPowerOcl]);
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec, *stateBuffer, 0U, sizeof(complex) * maxQPowerOcl, amp.get());
 
     for (size_t i = 0U; i < maxQPowerOcl; ++i) {
@@ -3134,7 +3060,7 @@ complex QEngineOCL::GetAmplitude(const bitCapInt& perm)
     }
 
     complex amp;
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec, *stateBuffer, sizeof(complex) * (bitCapIntOcl)perm, sizeof(complex), &amp);
 
     return amp;
@@ -3155,14 +3081,20 @@ void QEngineOCL::SetAmplitude(const bitCapInt& perm, const complex& amp)
         ClearBuffer(stateBuffer, 0U, maxQPowerOcl);
     }
 
-    permutationAmp = amp;
+    // A previous write from permutationAmp might still be in flight.
+    clFinish();
 
     if (runningNorm != REAL1_DEFAULT_ARG) {
-        runningNorm += norm(amp) - norm(permutationAmp);
+        complex oldAmp;
+        EventVecPtr readWaitVec = GetWaitEvents();
+        DISPATCH_BLOCK_READ(readWaitVec, *stateBuffer, sizeof(complex) * (bitCapIntOcl)perm, sizeof(complex), &oldAmp);
+        runningNorm += norm(amp) - norm(oldAmp);
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
-    device_context->EmplaceEvent([&](cl::Event& event) {
+    permutationAmp = amp;
+
+    EventVecPtr waitVec = GetWaitEvents();
+    EmplaceEvent([&](cl::Event& event) {
         tryOcl("Failed to enqueue buffer write", [&] {
             return queue.enqueueWriteBuffer(*stateBuffer, CL_FALSE, sizeof(complex) * (bitCapIntOcl)perm,
                 sizeof(complex), &permutationAmp, waitVec.get(), &event);
@@ -3233,7 +3165,7 @@ void QEngineOCL::GetQuantumState(complex* outputState)
             0, maxQPowerOcl, [&](const bitCapIntOcl& lcv, const unsigned& cpu) { outputState[lcv] = ZERO_CMPLX; });
     }
 
-    EventVecPtr waitVec = ResetWaitEvents();
+    EventVecPtr waitVec = GetWaitEvents();
     DISPATCH_BLOCK_READ(waitVec, *stateBuffer, 0U, sizeof(complex) * maxQPowerOcl, outputState);
 }
 
@@ -3288,10 +3220,9 @@ real1_f QEngineOCL::SumSqrDiff(QEngineOCLPtr toCompare)
 
     const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ maxQPowerOcl, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
 
-    EventVecPtr waitVec = ResetWaitEvents();
     PoolItemPtr poolItem = GetFreePoolItem();
 
-    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
+    DISPATCH_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs);
 
     const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -3404,11 +3335,11 @@ void QEngineOCL::NormalizeState(real1_f nrm, real1_f norm_thresh, real1_f phaseA
 
     complex c_args[2]{ complex((real1)norm_thresh, ZERO_R1), std::polar((real1)nrm, (real1)phaseArg) };
     cl::Event writeRealArgsEvent;
-    DISPATCH_LOC_WRITE(*(poolItem->cmplxBuffer), sizeof(complex) << 1U, c_args, writeRealArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->cmplxBuffer), sizeof(complex) << 1U, c_args, writeRealArgsEvent);
 
     bitCapIntOcl bciArgs[1]{ maxQPowerOcl };
     cl::Event writeBCIArgsEvent;
-    DISPATCH_LOC_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs, writeBCIArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), bciArgs, writeBCIArgsEvent);
 
     const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -3416,7 +3347,6 @@ void QEngineOCL::NormalizeState(real1_f nrm, real1_f norm_thresh, real1_f phaseA
     // Wait for buffer write from limited lifetime objects
     writeRealArgsEvent.wait();
     writeBCIArgsEvent.wait();
-    wait_refs.clear();
 
     OCLAPI api_call;
     if (maxQPowerOcl == ngc) {
@@ -3445,10 +3375,10 @@ void QEngineOCL::UpdateRunningNorm(real1_f norm_thresh)
 
     const real1 r1_args[1]{ (real1)norm_thresh };
     cl::Event writeRealArgsEvent;
-    DISPATCH_LOC_WRITE(*(poolItem->realBuffer), sizeof(real1), r1_args, writeRealArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->realBuffer), sizeof(real1), r1_args, writeRealArgsEvent);
 
     cl::Event writeBCIArgsEvent;
-    DISPATCH_LOC_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), &maxQPowerOcl, writeBCIArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl), &maxQPowerOcl, writeBCIArgsEvent);
 
     const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
@@ -3456,7 +3386,6 @@ void QEngineOCL::UpdateRunningNorm(real1_f norm_thresh)
     // Wait for buffer write from limited lifetime objects
     writeRealArgsEvent.wait();
     writeBCIArgsEvent.wait();
-    wait_refs.clear();
 
     QueueCall(OCL_API_UPDATENORM, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, poolItem->realBuffer, nrmBuffer },
         sizeof(real1) * ngs);
@@ -3506,6 +3435,9 @@ BufferPtr QEngineOCL::MakeStateVecBuffer(std::shared_ptr<complex> nStateVec)
         return nullptr;
     }
 
+    // Kernels in flight can hold the last references to old state vectors. Don't let those accumulate in VRAM.
+    clFinish();
+
     if (nStateVec) {
         // The buffer must keep its host memory alive: a queued kernel can hold the last reference to the buffer, after
         // stateVec has already been replaced.
@@ -3533,7 +3465,7 @@ void QEngineOCL::ClearBuffer(BufferPtr buff, bitCapIntOcl offset, bitCapIntOcl s
 
     bitCapIntOcl bciArgs[2]{ size, offset };
     cl::Event writeArgsEvent;
-    DISPATCH_LOC_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 1U, bciArgs, writeArgsEvent);
+    DISPATCH_TEMP_ARGS_WRITE(*(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 1U, bciArgs, writeArgsEvent);
 
     const size_t ngc = FixWorkItemCount(size, nrmGroupCount);
     const size_t ngs = FixGroupSize(ngc, nrmGroupSize);

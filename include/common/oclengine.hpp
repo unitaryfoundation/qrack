@@ -98,10 +98,8 @@ public:
     const bool is_cpu;
     const bool use_host_mem;
     cl::CommandQueue queue;
-    EventVecPtr wait_events;
 
 protected:
-    std::mutex waitEventsMutex;
     std::map<OCLAPI, cl::Kernel> calls;
     std::map<OCLAPI, std::unique_ptr<std::mutex>> mutexes;
 
@@ -127,7 +125,6 @@ public:
         , is_gpu(isGpu)
         , is_cpu(isCpu)
         , use_host_mem(useHostMem)
-        , wait_events(new EventVec())
 #if ENABLE_OCL_MEM_GUARDS
         , globalLimit((maxAlloc >= 0) ? maxAlloc : globalSize)
 #else
@@ -171,30 +168,6 @@ public:
     }
 
     OCLDeviceCall Reserve(OCLAPI call) { return OCLDeviceCall(*(mutexes[call]), calls[call]); }
-
-    EventVecPtr ResetWaitEvents()
-    {
-        std::lock_guard<std::mutex> guard(waitEventsMutex);
-        EventVecPtr waitVec = std::move(wait_events);
-        wait_events = EventVecPtr(new EventVec());
-        return waitVec;
-    }
-
-    template <typename Fn> void EmplaceEvent(Fn fn)
-    {
-        std::lock_guard<std::mutex> guard(waitEventsMutex);
-        wait_events->emplace_back();
-        fn(wait_events->back());
-    }
-
-    void WaitOnAllEvents()
-    {
-        std::lock_guard<std::mutex> guard(waitEventsMutex);
-        if ((wait_events.get())->size()) {
-            cl::Event::waitForEvents((const EventVec&)*(wait_events.get()));
-            wait_events->clear();
-        }
-    }
 
     size_t GetPreferredSizeMultiple()
     {

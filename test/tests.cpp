@@ -3524,6 +3524,103 @@ TEST_CASE_METHOD(QInterfaceTestFixture, "test_forcemstate")
     REQUIRE((norm(overlap) / (nrm * expectedProb)) > 0.99);
 }
 
+static double fidelity(const std::vector<complex>& a, const std::vector<complex>& b)
+{
+    std::complex<double> overlap = 0.0;
+    double aNorm = 0.0, bNorm = 0.0;
+    for (size_t i = 0U; i < a.size(); ++i) {
+        overlap += std::conj(std::complex<double>(a[i])) * std::complex<double>(b[i]);
+        aNorm += norm(a[i]);
+        bNorm += norm(b[i]);
+    }
+
+    return std::norm(overlap) / (aNorm * bNorm);
+}
+
+TEST_CASE_METHOD(QInterfaceTestFixture, "test_decompose_phases", "[sd_xfail]")
+{
+    const auto make = [&](bitLenInt n) {
+        return CreateQuantumInterface(
+            { testEngineType, testSubEngineType, testSubSubEngineType, testSubSubSubEngineType }, n, ZERO_BCI, rng);
+    };
+    if (!std::dynamic_pointer_cast<QEngine>(make(1U))) {
+        // Only applicable to QEngine types
+        return;
+    }
+
+    const auto scramble = [&](QInterfacePtr q) {
+        const bitLenInt n = q->GetQubitCount();
+        for (bitLenInt d = 0U; d < 4U; ++d) {
+            for (bitLenInt i = 0U; i < n; ++i) {
+                q->U(i, (real1_f)(4 * PI_R1 * q->Rand()), (real1_f)(4 * PI_R1 * q->Rand()),
+                    (real1_f)(4 * PI_R1 * q->Rand()));
+            }
+            for (bitLenInt i = d & 1U; (i + 1U) < n; i += 2U) {
+                q->CNOT(i, i + 1U);
+            }
+        }
+    };
+
+    // The last case has a part that is much larger than the remainder.
+    const bitLenInt sizes[3U][2U]{ { 5U, 3U }, { 6U, 1U }, { 1U, 12U } };
+    for (const auto& s : sizes) {
+        for (bitLenInt start = 0U; start <= s[0U]; ++start) {
+            QInterfacePtr rest = make(s[0U]);
+            QInterfacePtr part = make(s[1U]);
+            scramble(rest);
+            if (start & 1U) {
+                scramble(part);
+            } else {
+                // Y basis: all magnitudes are equal
+                for (bitLenInt i = 0U; i < s[1U]; ++i) {
+                    part->H(i);
+                    part->S(i);
+                }
+            }
+
+            std::vector<complex> restKet(pow2Ocl(s[0U])), partKet(pow2Ocl(s[1U]));
+            std::vector<complex> nRestKet(restKet.size()), nPartKet(partKet.size());
+            rest->GetQuantumState(restKet.data());
+            part->GetQuantumState(partKet.data());
+
+            rest->Compose(part, start);
+            QInterfacePtr disposed = rest->Clone();
+            QInterfacePtr dest = make(s[1U]);
+
+            rest->Decompose(start, dest);
+            rest->GetQuantumState(nRestKet.data());
+            dest->GetQuantumState(nPartKet.data());
+            REQUIRE(fidelity(restKet, nRestKet) > 0.999);
+            REQUIRE(fidelity(partKet, nPartKet) > 0.999);
+
+            disposed->Dispose(start, s[1U]);
+            disposed->GetQuantumState(nRestKet.data());
+            REQUIRE(fidelity(restKet, nRestKet) > 0.999);
+        }
+    }
+}
+
+TEST_CASE_METHOD(QInterfaceTestFixture, "test_setamplitude_norm")
+{
+    QEnginePtr engine = std::dynamic_pointer_cast<QEngine>(
+        CreateQuantumInterface({ testEngineType, testSubEngineType, testSubSubEngineType, testSubSubSubEngineType }, 3U,
+            ZERO_BCI, rng, ONE_CMPLX, false));
+    if (!engine) {
+        // Only applicable to QEngine types
+        return;
+    }
+
+    engine->SetAmplitude(1U, ONE_CMPLX);
+    REQUIRE_FLOAT((real1_f)engine->GetRunningNorm(), 2.0f);
+    engine->SetAmplitude(1U, complex(ZERO_R1, ONE_R1 / 2));
+    REQUIRE_FLOAT((real1_f)engine->GetRunningNorm(), 1.25f);
+
+    engine->ZeroAmplitudes();
+    engine->SetAmplitude(2U, ONE_CMPLX);
+    REQUIRE_FLOAT((real1_f)engine->GetRunningNorm(), 1.0f);
+    REQUIRE_FLOAT((real1_f)norm(engine->GetAmplitude(2U)), 1.0f);
+}
+
 TEST_CASE_METHOD(QInterfaceTestFixture, "test_disposestate")
 {
     // Single-pass kernels: compare every QEngine type against the direct inner product.

@@ -635,6 +635,12 @@ protected:
         return gs - (wic % gs);
     }
 
+    /**
+     * Pick the amplitude that DecomposeDispose() phases are relative to. The remainder permutation is just that of the
+     * greatest amplitude. The part permutation is the lowest that's comparably great, (rather than "the" greatest,)
+     * so that all pages of a QPager agree on it, even if amplitudes only differ by rounding error.
+     */
+    void PhaseReference(bitLenInt start, bitLenInt length, bitCapIntOcl& refRemainder, bitCapIntOcl& refPart);
     void DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCUDAPtr dest);
 
     using QEngine::Apply2x2;

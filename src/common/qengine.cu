@@ -657,6 +657,32 @@ __global__ void composemid(
     }
 }
 
+// Each work item outputs its (first) greatest amplitude norm, with every norm capped at "capPtr[0]".
+__global__ void maxnorm(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr, qCudaReal1* capPtr, qCudaReal1* maxNorms,
+    bitCapIntOcl* maxPerms)
+{
+    const bitCapIntOcl Nthreads = gridDim.x * blockDim.x;
+    const bitCapIntOcl maxI = bitCapIntOclPtr[0];
+    const bitCapIntOcl offset = bitCapIntOclPtr[1];
+    const bitCapIntOcl shift = bitCapIntOclPtr[2];
+    const qCudaReal1 cap = capPtr[0];
+
+    qCudaReal1 best = ZERO_R1_CUDA;
+    bitCapIntOcl bestPerm = 0U;
+    for (bitCapIntOcl lcv = ID; lcv < maxI; lcv += Nthreads) {
+        const qCudaCmplx amp = stateVec[offset | (lcv << shift)];
+        const qCudaReal1 rawNorm = qCudaDot(amp, amp);
+        const qCudaReal1 nrm = (rawNorm > cap) ? cap : rawNorm;
+        if (nrm > best) {
+            best = nrm;
+            bestPerm = lcv;
+        }
+    }
+
+    maxNorms[ID] = best;
+    maxPerms[ID] = bestPerm;
+}
+
 __global__ void decomposeprob(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr, qCudaReal1* remainderStateProb,
     qCudaReal1* remainderStateAngle, qCudaReal1* partStateProb, qCudaReal1* partStateAngle)
 {
@@ -664,55 +690,51 @@ __global__ void decomposeprob(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPt
     const bitCapIntOcl partPower = bitCapIntOclPtr[0];
     const bitCapIntOcl remainderPower = bitCapIntOclPtr[1];
     const bitLenInt start = (bitLenInt)bitCapIntOclPtr[2];
-    const bitCapIntOcl startMask = (1U << start) - 1U;
+    const bitCapIntOcl startMask = ((bitCapIntOcl)1U << start) - (bitCapIntOcl)1U;
     const bitLenInt len = (bitLenInt)bitCapIntOclPtr[3];
+    // Phases are relative to a "reference" remainder permutation and a "reference" part permutation.
+    const bitCapIntOcl refRemainder = bitCapIntOclPtr[4];
+    const bitCapIntOcl refPart = bitCapIntOclPtr[5];
+    const qCudaReal1 refAngle = qCudaArg(stateVec[refRemainder | refPart]);
 
+    // Each work item only writes its own elements.
     for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
         bitCapIntOcl j = lcv & startMask;
         j |= (lcv ^ j) << len;
 
         qCudaReal1 partProb = ZERO_R1_CUDA;
+        qCudaCmplx inner = make_qCudaCmplx(ZERO_R1_CUDA, ZERO_R1_CUDA);
 
         for (bitCapIntOcl k = 0U; k < partPower; ++k) {
-            const qCudaCmplx amp = stateVec[j | (k << start)];
-            const qCudaReal1 nrm = (qCudaReal1_f)qCudaDot(amp, amp);
-            partProb += nrm;
-            if (nrm > REAL1_EPSILON_CUDA) {
-                partStateAngle[k] += qCudaArg(amp) * (qCudaReal1)nrm;
-            }
+            const bitCapIntOcl l = k << start;
+            const qCudaCmplx amp = stateVec[j | l];
+            partProb += qCudaDot(amp, amp);
+            const qCudaCmplx term = zmul(qCudaConj(stateVec[refRemainder | l]), amp);
+            inner = make_qCudaCmplx(inner.x + term.x, inner.y + term.y);
         }
 
         remainderStateProb[lcv] = partProb;
+        remainderStateAngle[lcv] = qCudaArg(inner) + refAngle;
     }
 
     for (bitCapIntOcl lcv = ID; lcv < partPower; lcv += Nthreads) {
         const bitCapIntOcl j = lcv << start;
 
         qCudaReal1 partProb = ZERO_R1_CUDA;
+        qCudaCmplx inner = make_qCudaCmplx(ZERO_R1_CUDA, ZERO_R1_CUDA);
 
         for (bitCapIntOcl k = 0U; k < remainderPower; ++k) {
             bitCapIntOcl l = k & startMask;
-            l |= j | ((k ^ l) << len);
+            l |= (k ^ l) << len;
 
-            const qCudaCmplx amp = stateVec[l];
-            const qCudaReal1 nrm = (qCudaReal1_f)qCudaDot(amp, amp);
-            partProb += nrm;
-            if (nrm > REAL1_EPSILON_CUDA) {
-                remainderStateAngle[k] += qCudaArg(amp) * (qCudaReal1)nrm;
-            }
+            const qCudaCmplx amp = stateVec[j | l];
+            partProb += qCudaDot(amp, amp);
+            const qCudaCmplx term = zmul(qCudaConj(stateVec[refPart | l]), amp);
+            inner = make_qCudaCmplx(inner.x + term.x, inner.y + term.y);
         }
 
-        if (partProb > REAL1_EPSILON_CUDA) {
-            partStateAngle[lcv] /= partProb;
-        }
         partStateProb[lcv] = partProb;
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
-        const qCudaReal1 prob = remainderStateProb[lcv];
-        if (prob > REAL1_EPSILON_CUDA) {
-            remainderStateAngle[lcv] /= prob;
-        }
+        partStateAngle[lcv] = qCudaArg(inner);
     }
 }
 
@@ -736,44 +758,31 @@ __global__ void disposeprob(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr,
     const bitCapIntOcl partPower = bitCapIntOclPtr[0];
     const bitCapIntOcl remainderPower = bitCapIntOclPtr[1];
     const bitLenInt start = (bitLenInt)bitCapIntOclPtr[2];
-    const bitCapIntOcl startMask = (1U << start) - 1U;
-    const bitLenInt len = bitCapIntOclPtr[3];
+    const bitCapIntOcl startMask = ((bitCapIntOcl)1U << start) - (bitCapIntOcl)1U;
+    const bitLenInt len = (bitLenInt)bitCapIntOclPtr[3];
+    // Phases are relative to a "reference" remainder permutation and a "reference" part permutation.
+    const bitCapIntOcl refRemainder = bitCapIntOclPtr[4];
+    const bitCapIntOcl refPart = bitCapIntOclPtr[5];
+    const qCudaReal1 refAngle = qCudaArg(stateVec[refRemainder | refPart]);
 
+    // Each work item only writes its own elements.
     for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
         bitCapIntOcl j = lcv & startMask;
         j |= (lcv ^ j) << len;
 
         qCudaReal1 partProb = ZERO_R1_CUDA;
+        qCudaCmplx inner = make_qCudaCmplx(ZERO_R1_CUDA, ZERO_R1_CUDA);
 
         for (bitCapIntOcl k = 0U; k < partPower; ++k) {
-            qCudaCmplx amp = stateVec[j | (k << start)];
-            qCudaReal1 nrm = qCudaDot(amp, amp);
-            partProb += nrm;
+            const bitCapIntOcl l = k << start;
+            const qCudaCmplx amp = stateVec[j | l];
+            partProb += qCudaDot(amp, amp);
+            const qCudaCmplx term = zmul(qCudaConj(stateVec[refRemainder | l]), amp);
+            inner = make_qCudaCmplx(inner.x + term.x, inner.y + term.y);
         }
 
         remainderStateProb[lcv] = partProb;
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < partPower; lcv += Nthreads) {
-        const bitCapIntOcl j = lcv << start;
-
-        for (bitCapIntOcl k = 0U; k < remainderPower; ++k) {
-            bitCapIntOcl l = k & startMask;
-            l |= j | ((k ^ l) << len);
-
-            const qCudaCmplx amp = stateVec[l];
-            const qCudaReal1 nrm = (qCudaReal1_f)qCudaDot(amp, amp);
-            if (nrm > REAL1_EPSILON_CUDA) {
-                remainderStateAngle[k] += qCudaArg(amp) * (qCudaReal1)nrm;
-            }
-        }
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
-        const qCudaReal1 prob = remainderStateProb[lcv];
-        if (prob > REAL1_EPSILON_CUDA) {
-            remainderStateAngle[lcv] /= prob;
-        }
+        remainderStateAngle[lcv] = qCudaArg(inner) + refAngle;
     }
 }
 

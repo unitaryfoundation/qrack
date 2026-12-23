@@ -213,13 +213,13 @@ void QEngineCPU::SetAmplitude(const bitCapInt& perm, const complex& amp)
         return;
     }
 
-    if (runningNorm != REAL1_DEFAULT_ARG) {
-        runningNorm += norm(amp) - norm(stateVec->read((size_t)(uint64_t)perm));
-    }
-
     if (!stateVec) {
         ResetStateVec(AllocStateVec(maxQPowerOcl));
         stateVec->clear();
+    }
+
+    if (runningNorm != REAL1_DEFAULT_ARG) {
+        runningNorm += norm(amp) - norm(stateVec->read((size_t)(uint64_t)perm));
     }
 
     stateVec->write((size_t)(uint64_t)perm, amp);
@@ -1612,76 +1612,74 @@ void QEngineCPU::DecomposeDispose(bitLenInt start, bitLenInt length, QEngineCPUP
     }
     Finish();
 
+    // Pick the amplitude that phases are relative to. The remainder permutation is just that of the greatest amplitude.
+    // The part permutation is the lowest that's comparably great, (rather than "the" greatest,) so that all pages of a
+    // QPager agree on it, even if amplitudes only differ by rounding error.
+    const auto maxNorm = [&](size_t maxI, size_t offset, bitLenInt shift, real1 cap, real1& best) {
+        const unsigned numCores = GetConcurrencyLevel();
+        std::unique_ptr<real1[]> norms(new real1[numCores]());
+        std::unique_ptr<size_t[]> perms(new size_t[numCores]());
+        par_for(0U, maxI, [&](const size_t& lcv, const unsigned& cpu) {
+            const real1 nrm = std::min(cap, (real1)norm(stateVec->read(offset | (lcv << shift))));
+            if ((nrm > norms[cpu]) || ((nrm == norms[cpu]) && (lcv < perms[cpu]))) {
+                norms[cpu] = nrm;
+                perms[cpu] = lcv;
+            }
+        });
+
+        best = ZERO_R1;
+        size_t bestPerm = 0U;
+        for (unsigned i = 0U; i < numCores; ++i) {
+            if ((norms[i] > best) || ((norms[i] == best) && (perms[i] < bestPerm))) {
+                best = norms[i];
+                bestPerm = perms[i];
+            }
+        }
+
+        return bestPerm;
+    };
+
+    const size_t startMask = pow2Cpu(start) - 1U;
+    real1 best;
+    const size_t refRemainder = maxNorm(maxQPowerOcl, 0U, 0U, (real1)65504.0f, best) & ~((partPower - 1U) << start);
+    const size_t refPart = maxNorm(partPower, refRemainder, start, best * PHASE_REFERENCE_RATIO, best) << start;
+    const real1 refAngle = (real1)arg(stateVec->read(refRemainder | refPart));
+
+    // Each iteration only writes its own elements.
+    par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
+        size_t j = lcv & startMask;
+        j |= (lcv ^ j) << length;
+
+        real1 prob = ZERO_R1;
+        complex inner = ZERO_CMPLX;
+        for (size_t k = 0U; k < partPower; ++k) {
+            const size_t l = k << start;
+            const complex amp = stateVec->read(j | l);
+            prob += norm(amp);
+            inner += conj(stateVec->read(refRemainder | l)) * amp;
+        }
+
+        remainderStateProb[lcv] = prob;
+        remainderStateAngle[lcv] = (real1)arg(inner) + refAngle;
+    });
+
     if (destination) {
-        par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
-            size_t j = lcv & pow2MaskOcl(start);
-            j |= (lcv ^ j) << length;
-
-            for (size_t k = 0U; k < partPower; ++k) {
-                const complex amp = stateVec->read(j | (k << start));
-                const real1 nrm = norm(amp);
-                remainderStateProb[lcv] += nrm;
-                if (nrm > amplitudeFloor) {
-                    partStateAngle[k] += arg(amp) * nrm;
-                }
-            }
-        });
         par_for(0U, partPower, [&](const size_t& lcv, const unsigned& cpu) {
-            const size_t startMask = pow2MaskOcl(start);
             const size_t j = lcv << start;
 
+            real1 prob = ZERO_R1;
+            complex inner = ZERO_CMPLX;
             for (size_t k = 0U; k < remainderPower; ++k) {
                 size_t l = k & startMask;
-                l |= j | ((k ^ l) << length);
+                l |= (k ^ l) << length;
 
-                const complex amp = stateVec->read(l);
-                const real1 nrm = norm(amp);
-                partStateProb[lcv] += nrm;
-                if (nrm > amplitudeFloor) {
-                    remainderStateAngle[k] += arg(amp) * nrm;
-                }
+                const complex amp = stateVec->read(j | l);
+                prob += norm(amp);
+                inner += conj(stateVec->read(refPart | l)) * amp;
             }
 
-            const real1 prob = partStateProb[lcv];
-            if (prob > amplitudeFloor) {
-                partStateAngle[lcv] /= prob;
-            }
-        });
-        par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
-            const real1 prob = remainderStateProb[lcv];
-            if (prob > amplitudeFloor) {
-                remainderStateAngle[lcv] /= prob;
-            }
-        });
-    } else {
-        par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
-            size_t j = lcv & pow2MaskOcl(start);
-            j |= (lcv ^ j) << length;
-
-            for (size_t k = 0U; k < partPower; ++k) {
-                remainderStateProb[lcv] += norm(stateVec->read(j | (k << start)));
-            }
-        });
-        par_for(0U, partPower, [&](const size_t& lcv, const unsigned& cpu) {
-            const size_t startMask = pow2MaskOcl(start);
-            const size_t j = lcv << start;
-
-            for (size_t k = 0U; k < remainderPower; ++k) {
-                size_t l = k & startMask;
-                l |= j | ((k ^ l) << length);
-
-                const complex amp = stateVec->read(l);
-                const real1 nrm = norm(amp);
-                if (nrm > amplitudeFloor) {
-                    remainderStateAngle[k] += arg(amp) * nrm;
-                }
-            }
-        });
-        par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
-            const real1 prob = remainderStateProb[lcv];
-            if (prob > amplitudeFloor) {
-                remainderStateAngle[lcv] /= prob;
-            }
+            partStateProb[lcv] = prob;
+            partStateAngle[lcv] = (real1)arg(inner);
         });
     }
 

@@ -20,6 +20,7 @@
 #error OpenCL has not been enabled
 #endif
 
+#include <algorithm>
 #include <list>
 #include <mutex>
 
@@ -34,73 +35,25 @@ typedef std::shared_ptr<cl::Buffer> BufferPtr;
 class QEngineOCL;
 typedef std::shared_ptr<QEngineOCL> QEngineOCLPtr;
 
-struct QueueItem {
-    OCLAPI api_call;
-    size_t workItemCount;
-    size_t localGroupSize;
-    size_t deallocSize;
+/// The maximum count of kernels submitted, but not finished, per QEngineOCL
+#define QRACK_OCL_MAX_IN_FLIGHT 32U
+
+/// A kernel that has been submitted to the device, and what it needs until it's done
+struct InFlightItem {
+    cl::Event event;
     std::vector<BufferPtr> buffers;
-    size_t localBuffSize;
-    bool isSetDoNorm;
-    bool isSetRunningNorm;
-    bool doNorm;
-    real1 runningNorm;
+    size_t deallocSize;
 
-    QueueItem()
-        : api_call()
-        , workItemCount(0U)
-        , localGroupSize(0U)
-        , deallocSize(0U)
-        , buffers()
-        , localBuffSize(0U)
-        , isSetDoNorm(false)
-        , isSetRunningNorm(true)
-        , doNorm(false)
-        , runningNorm(ONE_R1)
-    {
-    }
-
-    QueueItem(OCLAPI ac, size_t wic, size_t lgs, size_t ds, std::vector<BufferPtr> b, size_t lbs)
-        : api_call(ac)
-        , workItemCount(wic)
-        , localGroupSize(lgs)
-        , deallocSize(ds)
+    InFlightItem(cl::Event e, std::vector<BufferPtr> b, size_t ds)
+        : event(e)
         , buffers(b)
-        , localBuffSize(lbs)
-        , isSetDoNorm(false)
-        , isSetRunningNorm(false)
-        , doNorm(false)
-        , runningNorm(ONE_R1)
+        , deallocSize(ds)
     {
     }
 
-    QueueItem(bool doNrm)
-        : api_call()
-        , workItemCount(0U)
-        , localGroupSize(0U)
-        , deallocSize(0U)
-        , buffers()
-        , localBuffSize(0U)
-        , isSetDoNorm(true)
-        , isSetRunningNorm(false)
-        , doNorm(doNrm)
-        , runningNorm(ONE_R1)
-    {
-    }
-
-    QueueItem(real1_f runningNrm)
-        : api_call()
-        , workItemCount(0U)
-        , localGroupSize(0U)
-        , deallocSize(0U)
-        , buffers()
-        , localBuffSize(0U)
-        , isSetDoNorm(false)
-        , isSetRunningNorm(true)
-        , doNorm(false)
-        , runningNorm(runningNrm)
-    {
-    }
+    /// This is negative, if the command failed.
+    cl_int status() const { return event.getInfo<CL_EVENT_COMMAND_EXECUTION_STATUS>(); }
+    bool isWaitNeeded() const { return status() > CL_COMPLETE; }
 };
 
 class PoolItem {
@@ -170,7 +123,7 @@ protected:
     bool didInit;
     bool usingHostRam;
     bool unlockHostMem;
-    cl_int callbackError;
+    cl_int dispatchError;
     size_t nrmGroupCount;
     size_t nrmGroupSize;
     size_t totalOclAllocSize;
@@ -178,7 +131,6 @@ protected:
     cl_map_flags lockSyncFlags;
     complex permutationAmp;
     std::shared_ptr<complex> stateVec;
-    std::mutex queue_mutex;
     cl::CommandQueue queue;
     cl::Context context;
     // stateBuffer is allocated as a shared_ptr, because it's the only buffer that will be acted on outside of
@@ -186,8 +138,9 @@ protected:
     BufferPtr stateBuffer;
     BufferPtr nrmBuffer;
     DeviceContextPtr device_context;
-    std::vector<EventVecPtr> wait_refs;
-    std::list<QueueItem> wait_queue_items;
+    // Every command that the next command must wait for
+    EventVec wait_events;
+    std::list<InFlightItem> in_flight;
     std::vector<PoolItemPtr> poolItems;
     std::unique_ptr<real1[], void (*)(real1*)> nrmArray;
     bool isSyncDispatch;
@@ -201,22 +154,19 @@ protected:
     }
 #endif
 
-    void checkCallbackError()
+    void checkDispatchError()
     {
-        if (callbackError == CL_SUCCESS) {
+        if (dispatchError == CL_SUCCESS) {
             return;
         }
 
-        wait_queue_items.clear();
-        wait_refs.clear();
-
-        throw std::runtime_error("Failed to enqueue kernel, error code: " + std::to_string(callbackError));
+        throw std::runtime_error("OpenCL kernel failed, error code: " + std::to_string(dispatchError));
     }
 
     // For std::function, cl_int use might discard int qualifiers.
     void tryOcl(std::string message, std::function<int()> oclCall)
     {
-        checkCallbackError();
+        checkDispatchError();
 
         if (oclCall() == CL_SUCCESS) {
             // Success
@@ -240,9 +190,6 @@ protected:
             return;
         }
 
-        wait_queue_items.clear();
-        wait_refs.clear();
-
         // We're fatally blocked. Throw to exit.
         throw std::runtime_error(message + ", error code: " + std::to_string(error));
     }
@@ -255,7 +202,7 @@ protected:
         didInit = orig->didInit;
         usingHostRam = orig->usingHostRam;
         unlockHostMem = orig->unlockHostMem;
-        callbackError = orig->callbackError;
+        dispatchError = orig->dispatchError;
         nrmGroupCount = orig->nrmGroupCount;
         nrmGroupSize = orig->nrmGroupSize;
         AddAlloc(orig->totalOclAllocSize);
@@ -263,15 +210,14 @@ protected:
         lockSyncFlags = orig->lockSyncFlags;
         permutationAmp = orig->permutationAmp;
         stateVec = orig->stateVec;
-        // queue_mutex = orig->queue_mutex;
         queue = orig->queue;
         context = orig->context;
         stateBuffer = orig->stateBuffer;
         nrmBuffer = orig->nrmBuffer;
         device_context = orig->device_context;
-        wait_refs = orig->wait_refs;
-        wait_queue_items = orig->wait_queue_items;
-        poolItems = orig->poolItems;
+        wait_events = orig->wait_events;
+        poolItems.clear();
+        in_flight.clear();
     }
 
 public:
@@ -306,7 +252,8 @@ public:
     ~QEngineOCL()
     {
         // Theoretically, all user output is blocking, so don't throw in destructor.
-        callbackError = CL_SUCCESS;
+        DrainInFlight();
+        dispatchError = CL_SUCCESS;
         // Make sure we track device allocation.
         FreeAll();
     }
@@ -448,13 +395,13 @@ public:
         real1_f nrm = REAL1_DEFAULT_ARG, real1_f norm_thresh = REAL1_DEFAULT_ARG, real1_f phaseArg = ZERO_R1_F);
     void UpdateRunningNorm(real1_f norm_thresh = REAL1_DEFAULT_ARG);
     void Finish() { clFinish(); };
-    bool isFinished() { return wait_queue_items.empty(); };
+    bool isFinished()
+    {
+        return std::all_of(in_flight.begin(), in_flight.end(), [](const InFlightItem& i) { return !i.isWaitNeeded(); });
+    };
 
     QInterfacePtr Clone();
     QInterfacePtr Copy();
-
-    void PopQueue(bool isDispatch);
-    void DispatchQueue();
 
 protected:
     void AddAlloc(size_t size)
@@ -474,7 +421,7 @@ protected:
 
     BufferPtr MakeBuffer(cl_mem_flags flags, size_t size, void* host_ptr = nullptr)
     {
-        checkCallbackError();
+        checkDispatchError();
 
         cl_int error;
         BufferPtr toRet = std::make_shared<cl::Buffer>(context, flags, size, host_ptr, &error);
@@ -529,9 +476,8 @@ protected:
             stateBuffer = MakeStateVecBuffer(stateVec);
             tryOcl("Failed to write buffer", [&] {
                 return queue.enqueueWriteBuffer(
-                    *stateBuffer, CL_TRUE, 0U, sizeof(complex) * maxQPowerOcl, copyVec.get(), ResetWaitEvents().get());
+                    *stateBuffer, CL_TRUE, 0U, sizeof(complex) * maxQPowerOcl, copyVec.get(), GetWaitEvents().get());
             });
-            wait_refs.clear();
             copyVec = nullptr;
         }
 
@@ -539,38 +485,24 @@ protected:
     }
 
     void QueueCall(OCLAPI api_call, size_t workItemCount, size_t localGroupSize, std::vector<BufferPtr> args,
-        size_t localBuffSize = 0U, size_t deallocSize = 0U)
+        size_t localBuffSize = 0U, size_t deallocSize = 0U);
+
+    /// Wait for the oldest kernel in flight, if necessary, and release its resources.
+    void RetireFront();
+    /// Wait for everything in flight, without checking for errors.
+    void DrainInFlight();
+
+    /// Enqueue a command that the next command must wait for.
+    template <typename Fn> void EmplaceEvent(Fn fn)
     {
-        if (localBuffSize > device_context->GetLocalSize()) {
-            throw bad_alloc("Local memory limits exceeded in QEngineOCL::QueueCall()");
-        }
-        AddQueueItem(QueueItem(api_call, workItemCount, localGroupSize, deallocSize, args, localBuffSize));
-#if ENABLE_ENV_VARS
-        // QRACK_OCL_SYNC=1: finish every kernel before returning. Works around the asynchronous dispatch queue
-        // producing NaN/garbage or segfaults on drivers that break minimum v1.1 OpenCL specification (see PoCL).
-        if (isSyncDispatch) {
-            clFinish();
-        }
-#endif
+        cl::Event event;
+        fn(event);
+        wait_events.push_back(event);
     }
 
-    void QueueSetDoNormalize(bool doNorm) { AddQueueItem(QueueItem(doNorm)); }
-    void QueueSetRunningNorm(real1_f runningNrm) { AddQueueItem(QueueItem(runningNrm)); }
-    void AddQueueItem(const QueueItem& item)
-    {
-        bool isBase;
-        // For lock_guard:
-        if (true) {
-            std::lock_guard<std::mutex> lock(queue_mutex);
-            checkCallbackError();
-            isBase = wait_queue_items.empty();
-            wait_queue_items.push_back(item);
-        }
-
-        if (isBase) {
-            DispatchQueue();
-        }
-    }
+    // Kernels take the norm by value, when they are submitted, so there is nothing to defer.
+    void QueueSetDoNormalize(bool doNorm) { doNormalize = doNorm; }
+    void QueueSetRunningNorm(real1_f runningNrm) { runningNorm = (real1)runningNrm; }
 
     real1_f GetExpectation(bitLenInt valueStart, bitLenInt valueLength);
 
@@ -644,6 +576,12 @@ protected:
         return gs - (wic % gs);
     }
 
+    /**
+     * Pick the amplitude that DecomposeDispose() phases are relative to. The remainder permutation is just that of the
+     * greatest amplitude. The part permutation is the lowest that's comparably great, (rather than "the" greatest,)
+     * so that all pages of a QPager agree on it, even if amplitudes only differ by rounding error.
+     */
+    void PhaseReference(bitLenInt start, bitLenInt length, bitCapIntOcl& refRemainder, bitCapIntOcl& refPart);
     void DecomposeDispose(bitLenInt start, bitLenInt length, QEngineOCLPtr dest);
 
     using QEngine::Apply2x2;
@@ -669,7 +607,8 @@ protected:
     /* Utility functions used by the operations above. */
     void WaitCall(OCLAPI api_call, size_t workItemCount, size_t localGroupSize, std::vector<BufferPtr> args,
         size_t localBuffSize = 0U);
-    EventVecPtr ResetWaitEvents(bool waitQueue = true);
+    /// Get all events that a new command must wait for. (The caller doesn't take them: they're still tracked.)
+    EventVecPtr GetWaitEvents() { return std::make_shared<EventVec>(wait_events); }
     void ApplyMx(OCLAPI api_call, const bitCapIntOcl* bciArgs, const complex& nrm);
     real1_f Probx(OCLAPI api_call, const bitCapIntOcl* bciArgs);
 

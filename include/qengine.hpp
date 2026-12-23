@@ -19,6 +19,11 @@
 #include "qalu.hpp"
 #endif
 
+// A part permutation can be the phase reference of Decompose() and Dispose(), if its probability is at least this ratio
+// of the greatest. (The exact value isn't important, but common ratios of amplitudes, like 1/2, should not be close to
+// it.)
+#define PHASE_REFERENCE_RATIO ((real1)0.59f)
+
 namespace Qrack {
 
 class QEngine;

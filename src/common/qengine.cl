@@ -566,64 +566,83 @@ void kernel composemid(
     }
 }
 
-void kernel decomposeprob(global cmplx* stateVec, constant bitCapIntOcl4* bitCapIntOclPtr,
+// Each work item outputs its (first) greatest amplitude norm, with every norm capped at "capPtr[0]".
+void kernel maxnorm(global cmplx* stateVec, constant bitCapIntOcl* bitCapIntOclPtr, constant real1* capPtr,
+    global real1* maxNorms, global bitCapIntOcl* maxPerms)
+{
+    const bitCapIntOcl Nthreads = get_global_size(0);
+    const bitCapIntOcl maxI = bitCapIntOclPtr[0];
+    const bitCapIntOcl offset = bitCapIntOclPtr[1];
+    const bitCapIntOcl shift = bitCapIntOclPtr[2];
+    const real1 cap = capPtr[0];
+
+    real1 best = ZERO_R1;
+    bitCapIntOcl bestPerm = 0U;
+    for (bitCapIntOcl lcv = ID; lcv < maxI; lcv += Nthreads) {
+        const cmplx amp = stateVec[offset | (lcv << shift)];
+        const real1 rawNorm = dot(amp, amp);
+        const real1 nrm = (rawNorm > cap) ? cap : rawNorm;
+        if (nrm > best) {
+            best = nrm;
+            bestPerm = lcv;
+        }
+    }
+
+    maxNorms[ID] = best;
+    maxPerms[ID] = bestPerm;
+}
+
+void kernel decomposeprob(global cmplx* stateVec, constant bitCapIntOcl* bitCapIntOclPtr,
     global real1* remainderStateProb, global real1* remainderStateAngle, global real1* partStateProb,
     global real1* partStateAngle)
 {
     const bitCapIntOcl Nthreads = get_global_size(0);
-    const bitCapIntOcl4 args = bitCapIntOclPtr[0];
-    const bitCapIntOcl partPower = args.x;
-    const bitCapIntOcl remainderPower = args.y;
-    const bitLenInt start = (bitLenInt)args.z;
+    const bitCapIntOcl partPower = bitCapIntOclPtr[0];
+    const bitCapIntOcl remainderPower = bitCapIntOclPtr[1];
+    const bitLenInt start = (bitLenInt)bitCapIntOclPtr[2];
     const bitCapIntOcl startMask = (ONE_BCI << start) - ONE_BCI;
-    const bitLenInt len = (bitLenInt)args.w;
+    const bitLenInt len = (bitLenInt)bitCapIntOclPtr[3];
+    // Phases are relative to a "reference" remainder permutation and a "reference" part permutation.
+    const bitCapIntOcl refRemainder = bitCapIntOclPtr[4];
+    const bitCapIntOcl refPart = bitCapIntOclPtr[5];
+    const real1 refAngle = arg(stateVec[refRemainder | refPart]);
 
+    // Each work item only writes its own elements.
     for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
         bitCapIntOcl j = lcv & startMask;
         j |= (lcv ^ j) << len;
 
         real1 partProb = ZERO_R1;
+        cmplx inner = (cmplx)(ZERO_R1, ZERO_R1);
 
         for (bitCapIntOcl k = 0U; k < partPower; ++k) {
-            const cmplx amp = stateVec[j | (k << start)];
-            const real1 nrm = dot(amp, amp);
-            partProb += nrm;
-            if (nrm > REAL1_EPSILON) {
-                partStateAngle[k] += arg(amp) * nrm;
-            }
+            const bitCapIntOcl l = k << start;
+            const cmplx amp = stateVec[j | l];
+            partProb += dot(amp, amp);
+            inner += zmul(conj(stateVec[refRemainder | l]), amp);
         }
 
         remainderStateProb[lcv] = partProb;
+        remainderStateAngle[lcv] = arg(inner) + refAngle;
     }
 
     for (bitCapIntOcl lcv = ID; lcv < partPower; lcv += Nthreads) {
         const bitCapIntOcl j = lcv << start;
 
         real1 partProb = ZERO_R1;
+        cmplx inner = (cmplx)(ZERO_R1, ZERO_R1);
 
         for (bitCapIntOcl k = 0U; k < remainderPower; ++k) {
             bitCapIntOcl l = k & startMask;
-            l |= j | ((k ^ l) << len);
+            l |= (k ^ l) << len;
 
-            const cmplx amp = stateVec[l];
-            const real1 nrm = dot(amp, amp);
-            partProb += nrm;
-            if (nrm > REAL1_EPSILON) {
-                remainderStateAngle[k] += arg(amp) * nrm;
-            }
+            const cmplx amp = stateVec[j | l];
+            partProb += dot(amp, amp);
+            inner += zmul(conj(stateVec[refPart | l]), amp);
         }
 
-        if (partProb > REAL1_EPSILON) {
-            partStateAngle[lcv] /= partProb;
-        }
         partStateProb[lcv] = partProb;
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
-        const real1 prob = remainderStateProb[lcv];
-        if (prob > REAL1_EPSILON) {
-            remainderStateAngle[lcv] /= prob;
-        }
+        partStateAngle[lcv] = arg(inner);
     }
 }
 
@@ -638,51 +657,37 @@ void kernel decomposeamp(
     }
 }
 
-void kernel disposeprob(global cmplx* stateVec, constant bitCapIntOcl4* bitCapIntOclPtr,
+void kernel disposeprob(global cmplx* stateVec, constant bitCapIntOcl* bitCapIntOclPtr,
     global real1* remainderStateProb, global real1* remainderStateAngle)
 {
     const bitCapIntOcl Nthreads = get_global_size(0);
-    const bitCapIntOcl4 args = bitCapIntOclPtr[0];
-    const bitCapIntOcl partPower = args.x;
-    const bitCapIntOcl remainderPower = args.y;
-    const bitLenInt start = (bitLenInt)args.z;
+    const bitCapIntOcl partPower = bitCapIntOclPtr[0];
+    const bitCapIntOcl remainderPower = bitCapIntOclPtr[1];
+    const bitLenInt start = (bitLenInt)bitCapIntOclPtr[2];
     const bitCapIntOcl startMask = (ONE_BCI << start) - ONE_BCI;
-    const bitLenInt len = args.w;
+    const bitLenInt len = (bitLenInt)bitCapIntOclPtr[3];
+    // Phases are relative to a "reference" remainder permutation and a "reference" part permutation.
+    const bitCapIntOcl refRemainder = bitCapIntOclPtr[4];
+    const bitCapIntOcl refPart = bitCapIntOclPtr[5];
+    const real1 refAngle = arg(stateVec[refRemainder | refPart]);
 
+    // Each work item only writes its own elements.
     for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
         bitCapIntOcl j = lcv & startMask;
         j |= (lcv ^ j) << len;
 
         real1 partProb = ZERO_R1;
+        cmplx inner = (cmplx)(ZERO_R1, ZERO_R1);
 
         for (bitCapIntOcl k = 0U; k < partPower; ++k) {
-            const cmplx amp = stateVec[j | (k << start)];
+            const bitCapIntOcl l = k << start;
+            const cmplx amp = stateVec[j | l];
             partProb += dot(amp, amp);
+            inner += zmul(conj(stateVec[refRemainder | l]), amp);
         }
 
         remainderStateProb[lcv] = partProb;
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < partPower; lcv += Nthreads) {
-        const bitCapIntOcl j = lcv << start;
-
-        for (bitCapIntOcl k = 0U; k < remainderPower; ++k) {
-            bitCapIntOcl l = k & startMask;
-            l |= j | ((k ^ l) << len);
-
-            const cmplx amp = stateVec[l];
-            const real1 nrm = dot(amp, amp);
-            if (nrm > REAL1_EPSILON) {
-                remainderStateAngle[k] += arg(amp) * nrm;
-            }
-        }
-    }
-
-    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
-        const real1 prob = remainderStateProb[lcv];
-        if (prob > REAL1_EPSILON) {
-            remainderStateAngle[lcv] /= prob;
-        }
+        remainderStateAngle[lcv] = arg(inner) + refAngle;
     }
 }
 
