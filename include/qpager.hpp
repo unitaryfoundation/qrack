@@ -12,6 +12,8 @@
 #pragma once
 
 #include "qengine.hpp"
+
+#include <algorithm>
 #if ENABLE_OPENCL
 #include "common/oclengine.hpp"
 #endif
@@ -347,6 +349,15 @@ public:
     QInterfacePtr Decompose(bitLenInt start, bitLenInt length);
     void Dispose(bitLenInt start, bitLenInt length);
     void Dispose(bitLenInt start, bitLenInt length, const bitCapInt& disposedPerm);
+    /// Every disposed bit must be within a page.
+    bool CanDisposeState(const std::vector<bitLenInt>& bits)
+    {
+        const bitLenInt qpp = qubitsPerPage();
+        return (bits.size() < qpp) &&
+            std::all_of(bits.begin(), bits.end(), [&](const bitLenInt& bit) { return bit < qpp; }) &&
+            std::all_of(qPages.begin(), qPages.end(), [&](const QEnginePtr& p) { return p->CanDisposeState(bits); });
+    }
+    real1_f DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm = true);
     using QEngine::Allocate;
     bitLenInt Allocate(bitLenInt start, bitLenInt length);
 

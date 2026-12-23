@@ -3455,6 +3455,156 @@ TEST_CASE_METHOD(QInterfaceTestFixture, "test_probmask")
     REQUIRE(qftReg->ProbMask(0x3, 0x3) < 0.01);
 }
 
+TEST_CASE_METHOD(QInterfaceTestFixture, "test_forcemstate")
+{
+    // Compare against the direct inner product, for a random entangled state and a scattered register.
+    const bitLenInt n = 6U;
+    const std::vector<bitLenInt> bits{ 4U, 0U, 3U };
+    qftReg = CreateQuantumInterface(
+        { testEngineType, testSubEngineType, testSubSubEngineType, testSubSubSubEngineType }, n, ZERO_BCI, rng);
+    for (bitLenInt d = 0U; d < 3U; ++d) {
+        for (bitLenInt i = 0U; i < n; ++i) {
+            qftReg->U(i, (real1_f)(4 * PI_R1 * qftReg->Rand()), (real1_f)(4 * PI_R1 * qftReg->Rand()),
+                (real1_f)(4 * PI_R1 * qftReg->Rand()));
+        }
+        for (bitLenInt i = d & 1U; i < (n - 1U); i += 2U) {
+            qftReg->CNOT(i, i + 1U);
+        }
+    }
+
+    complex ket[64U];
+    qftReg->GetQuantumState(ket);
+    qftReg->SetQuantumState(ket);
+
+    complex target[8U];
+    for (size_t i = 0U; i < 8U; ++i) {
+        target[i] = complex((real1)(qftReg->Rand() - 0.5f), (real1)(qftReg->Rand() - 0.5f));
+    }
+    // One branch has no target amplitude at all.
+    target[2U] = ZERO_CMPLX;
+    target[3U] = ZERO_CMPLX;
+    double nrm = 0.0;
+    for (size_t i = 0U; i < 8U; ++i) {
+        nrm += norm(target[i]);
+    }
+
+    const auto spread = [&](size_t r, size_t k) {
+        size_t p = ((r & 1U) << 1U) | ((r & 2U) << 1U) | ((r & 4U) << 3U);
+        for (size_t b = 0U; b < 3U; ++b) {
+            p |= ((k >> b) & 1U) << bits[b];
+        }
+        return p;
+    };
+
+    complex slice[8U];
+    qftReg->GetAmplitudes(bits, spread(5U, 6U), slice);
+    for (size_t k = 0U; k < 8U; ++k) {
+        REQUIRE(norm(slice[k] - ket[spread(5U, k)]) < 1e-6);
+    }
+
+    complex expected[8U];
+    double expectedProb = 0.0;
+    for (size_t r = 0U; r < 8U; ++r) {
+        expected[r] = ZERO_CMPLX;
+        for (size_t k = 0U; k < 8U; ++k) {
+            expected[r] += conj(target[k]) * ket[spread(r, k)];
+        }
+        expectedProb += norm(expected[r]) / nrm;
+    }
+
+    const double prob = qftReg->ForceMState(bits, target);
+    REQUIRE(abs(prob - expectedProb) < 1e-3);
+
+    complex out[64U];
+    qftReg->GetQuantumState(out);
+    complex overlap = ZERO_CMPLX;
+    for (size_t r = 0U; r < 8U; ++r) {
+        overlap += conj(expected[r]) * out[spread(r, 0U)];
+    }
+    REQUIRE((norm(overlap) / (nrm * expectedProb)) > 0.99);
+}
+
+TEST_CASE_METHOD(QInterfaceTestFixture, "test_disposestate")
+{
+    // Single-pass kernels: compare every QEngine type against the direct inner product.
+    const bitLenInt n = 9U;
+    const std::vector<bitLenInt> bits{ 4U, 0U, 3U };
+    const std::vector<bitLenInt> rest{ 1U, 2U, 5U, 6U, 7U, 8U };
+    qftReg = CreateQuantumInterface(
+        { testEngineType, testSubEngineType, testSubSubEngineType, testSubSubSubEngineType }, n, ZERO_BCI, rng);
+    QEnginePtr engine = std::dynamic_pointer_cast<QEngine>(qftReg);
+    if (!engine || !engine->CanDisposeState(bits)) {
+        // Not applicable to this layer stack.
+        return;
+    }
+
+    for (bitLenInt d = 0U; d < 4U; ++d) {
+        for (bitLenInt i = 0U; i < n; ++i) {
+            qftReg->U(i, (real1_f)(4 * PI_R1 * qftReg->Rand()), (real1_f)(4 * PI_R1 * qftReg->Rand()),
+                (real1_f)(4 * PI_R1 * qftReg->Rand()));
+        }
+        for (bitLenInt i = d & 1U; i < (n - 1U); i += 2U) {
+            qftReg->CNOT(i, i + 1U);
+        }
+    }
+    std::vector<complex> ket(512U);
+    qftReg->GetQuantumState(ket.data());
+
+    complex target[8U];
+    double nrm = 0.0;
+    for (size_t k = 0U; k < 8U; ++k) {
+        target[k] = (k == 5U) ? ZERO_CMPLX : complex((real1)(qftReg->Rand() - 0.5f), (real1)(qftReg->Rand() - 0.5f));
+        nrm += norm(target[k]);
+    }
+
+    std::vector<complex> expected(64U, ZERO_CMPLX);
+    double expectedProb = 0.0;
+    for (size_t r = 0U; r < 64U; ++r) {
+        size_t p = 0U;
+        for (size_t b = 0U; b < rest.size(); ++b) {
+            p |= ((r >> b) & 1U) << rest[b];
+        }
+        for (size_t k = 0U; k < 8U; ++k) {
+            size_t o = p;
+            for (size_t b = 0U; b < bits.size(); ++b) {
+                o |= ((k >> b) & 1U) << bits[b];
+            }
+            expected[r] += conj(target[k]) * ket[o];
+        }
+        expectedProb += norm(expected[r]) / nrm;
+    }
+
+    const double prob = engine->DisposeState(bits, target);
+    REQUIRE(abs(prob - expectedProb) < 1e-3);
+    REQUIRE(qftReg->GetQubitCount() == 6U);
+
+    std::vector<complex> out(64U);
+    qftReg->GetQuantumState(out.data());
+    complex overlap = ZERO_CMPLX;
+    double outNrm = 0.0;
+    for (size_t r = 0U; r < 64U; ++r) {
+        overlap += conj(expected[r]) * out[r];
+        outNrm += norm(out[r]);
+    }
+    REQUIRE(abs(outNrm - 1.0) < 1e-3);
+    REQUIRE((norm(overlap) / (nrm * expectedProb)) > 0.99);
+
+    // The engine should still work normally, afterward.
+    qftReg->H(2U);
+    qftReg->CNOT(2U, 5U);
+    qftReg->GetQuantumState(out.data());
+    outNrm = 0.0;
+    for (size_t r = 0U; r < 64U; ++r) {
+        outNrm += norm(out[r]);
+    }
+    REQUIRE(abs(outNrm - 1.0) < 1e-3);
+
+    // An impossible outcome has 0 probability.
+    qftReg->SetPermutation(ZERO_BCI);
+    const complex one[2U]{ ZERO_CMPLX, ONE_CMPLX };
+    REQUIRE(engine->DisposeState({ 1U }, one) < 1e-6);
+}
+
 TEST_CASE_METHOD(QInterfaceTestFixture, "test_probmaskall")
 {
     qftReg = CreateQuantumInterface(

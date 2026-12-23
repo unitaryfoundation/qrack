@@ -791,6 +791,31 @@ __global__ void dispose(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr, qCu
     }
 }
 
+__global__ void disposestate(
+    qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr, qCudaCmplx* nStateVec, qCudaCmplx* amps, bitCapIntOcl* offsets)
+{
+    const bitCapIntOcl Nthreads = gridDim.x * blockDim.x;
+    const bitCapIntOcl remainderPower = bitCapIntOclPtr[0];
+    const bitCapIntOcl bitCount = bitCapIntOclPtr[1];
+    const bitCapIntOcl ampCount = bitCapIntOclPtr[2];
+    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
+        // Insert a 0 for each disposed bit.
+        bitCapIntOcl i = lcv;
+        for (bitCapIntOcl p = 0U; p < bitCount; ++p) {
+            const bitCapIntOcl iLow = i & (offsets[p] - 1U);
+            i = iLow | ((i ^ iLow) << 1U);
+        }
+
+        // Inner product with the target state
+        qCudaCmplx amp = make_qCudaCmplx(ZERO_R1_CUDA, ZERO_R1_CUDA);
+        for (bitCapIntOcl k = 0U; k < ampCount; ++k) {
+            const qCudaCmplx term = zmul(amps[k], stateVec[i | offsets[bitCount + k]]);
+            amp = make_qCudaCmplx(amp.x + term.x, amp.y + term.y);
+        }
+        nStateVec[lcv] = amp;
+    }
+}
+
 __global__ void prob(qCudaCmplx* stateVec, bitCapIntOcl* bitCapIntOclPtr, qCudaReal1* sumBuffer)
 {
     const bitCapIntOcl Nthreads = gridDim.x * blockDim.x;

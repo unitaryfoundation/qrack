@@ -345,6 +345,16 @@ public:
         RunAsAmplitudes([&](QInterfacePtr ls) { toRet = ls->ForceM(qubit, result, doForce, doApply); }, { qubit });
         return toRet;
     }
+    real1_f ForceMState(const std::vector<bitLenInt>& bits, const complex* state)
+    {
+        real1_f toRet;
+        RunAsAmplitudes([&](QInterfacePtr ls) { toRet = ls->ForceMState(bits, state); });
+        return toRet;
+    }
+    void GetAmplitudes(const std::vector<bitLenInt>& bits, const bitCapInt& perm, complex* outputState)
+    {
+        RunAsAmplitudes([&](QInterfacePtr ls) { ls->GetAmplitudes(bits, perm, outputState); });
+    }
 
     std::map<bitCapInt, int> MultiShotMeasureMask(const std::vector<bitCapInt>& qPowers, unsigned shots)
     {

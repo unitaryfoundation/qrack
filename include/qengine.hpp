@@ -68,6 +68,14 @@ protected:
 
     void EitherMtrx(const std::vector<bitLenInt>& controls, const complex mtrx[4U], bitLenInt target, bool isAnti);
 
+    /**
+     * Prepare the arguments for DisposeState(). "amps" gets the conjugated nonzero amplitudes of "state", with norm
+     * 2^bits.size(). "offsets" gets the sorted powers of 2 of "bits", followed by the state vector offset of each of
+     * "amps".
+     */
+    void PrepareDisposeState(const std::vector<bitLenInt>& bits, const complex* state, std::vector<complex>& amps,
+        std::vector<bitCapIntOcl>& offsets);
+
     virtual void Copy(QInterfacePtr orig) { Copy(std::dynamic_pointer_cast<QEngine>(orig)); }
     virtual void Copy(QEnginePtr orig)
     {
@@ -143,6 +151,21 @@ public:
     virtual void ShuffleBuffers(QEnginePtr engine) = 0;
     /** Clone this QEngine's settings, with a zeroed state vector */
     virtual QEnginePtr CloneEmpty() = 0;
+
+    /** Can DisposeState() be used for these bits? */
+    virtual bool CanDisposeState(const std::vector<bitLenInt>& bits) { return false; }
+    /**
+     * Like ForceMState(), in a single pass, but dispose of "bits" instead of leaving them as |0>. (At least one qubit
+     * must remain.) Use only if CanDisposeState(bits) is true.
+     *
+     * If the returned probability is 0, then "bits" are still disposed, but the remaining state is not meaningful. If
+     * "doNorm" is false, then the remaining state is not normalized, and GetRunningNorm() gives its norm. (That norm is
+     * larger than the returned probability by a factor of 2^bits.size(), to preserve precision.)
+     */
+    virtual real1_f DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm = true)
+    {
+        throw std::domain_error("DisposeState() is not implemented for this QEngine type!");
+    }
 
     /** Add an operation to the (OpenCL) queue, to set the value of `doNormalize`, which controls whether to
      * automatically normalize the state. */

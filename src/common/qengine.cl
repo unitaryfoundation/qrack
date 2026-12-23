@@ -701,6 +701,31 @@ void kernel dispose(global cmplx* stateVec, constant bitCapIntOcl4* bitCapIntOcl
     }
 }
 
+void kernel disposestate(global cmplx* stateVec, constant bitCapIntOcl4* bitCapIntOclPtr, global cmplx* nStateVec,
+    global cmplx* amps, global bitCapIntOcl* offsets)
+{
+    const bitCapIntOcl Nthreads = get_global_size(0);
+    const bitCapIntOcl4 args = bitCapIntOclPtr[0];
+    const bitCapIntOcl remainderPower = args.x;
+    const bitCapIntOcl bitCount = args.y;
+    const bitCapIntOcl ampCount = args.z;
+    for (bitCapIntOcl lcv = ID; lcv < remainderPower; lcv += Nthreads) {
+        // Insert a 0 for each disposed bit.
+        bitCapIntOcl i = lcv;
+        for (bitCapIntOcl p = 0U; p < bitCount; ++p) {
+            const bitCapIntOcl iLow = i & (offsets[p] - ONE_BCI);
+            i = iLow | ((i ^ iLow) << ONE_BCI);
+        }
+
+        // Inner product with the target state
+        cmplx amp = (cmplx)(ZERO_R1, ZERO_R1);
+        for (bitCapIntOcl k = 0U; k < ampCount; ++k) {
+            amp += zmul(amps[k], stateVec[i | offsets[bitCount + k]]);
+        }
+        nStateVec[lcv] = amp;
+    }
+}
+
 void kernel prob(global cmplx* stateVec, constant bitCapIntOcl2* bitCapIntOclPtr, global real1* sumBuffer,
     local real1* lBuffer)
 {

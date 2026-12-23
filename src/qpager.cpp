@@ -793,6 +793,35 @@ void QPager::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dispose
     SeparateEngines();
 }
 
+real1_f QPager::DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm)
+{
+    if (!CanDisposeState(bits)) {
+        throw std::invalid_argument("QPager::DisposeState bits must all be within a page!");
+    }
+
+    real1_f toRet = ZERO_R1_F;
+    for (const QEnginePtr& qPage : qPages) {
+        toRet += qPage->DisposeState(bits, state, false);
+    }
+
+    if (doNorm) {
+        if (toRet > ZERO_R1_F) {
+            // This is the sum of the page norms.
+            NormalizeState();
+        }
+        for (const QEnginePtr& qPage : qPages) {
+            qPage->QueueSetRunningNorm(ONE_R1_F);
+        }
+    }
+
+    SetQubitCount(qubitCount - (bitLenInt)bits.size());
+
+    CombineEngines(thresholdQubitsPerPage);
+    SeparateEngines();
+
+    return clampProb(toRet);
+}
+
 bitLenInt QPager::Allocate(bitLenInt start, bitLenInt length)
 {
     if (!length) {

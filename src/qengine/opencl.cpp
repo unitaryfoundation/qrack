@@ -44,10 +44,11 @@ namespace Qrack {
     tryOcl("Failed to enqueue buffer write",                                                                           \
         [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, nullptr, &clEvent); });
 
+// This must block: the host arrays are usually on the caller's stack, and the caller might return first.
 #define DISPATCH_WRITE(waitVec, buff, size, array)                                                                     \
     device_context->EmplaceEvent([&](cl::Event& event) {                                                               \
         tryOcl("Failed to enqueue buffer write",                                                                       \
-            [&] { return queue.enqueueWriteBuffer(buff, CL_FALSE, 0U, size, array, waitVec.get(), &event); });         \
+            [&] { return queue.enqueueWriteBuffer(buff, CL_TRUE, 0U, size, array, waitVec.get(), &event); });          \
     });
 
 #define DISPATCH_BLOCK_READ(waitVec, buff, offset, length, array)                                                      \
@@ -1651,6 +1652,70 @@ void QEngineOCL::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dis
     ResetStateBuffer(nStateBuffer);
 
     SubtractAlloc(sizeDiff);
+}
+
+real1_f QEngineOCL::DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm)
+{
+    std::vector<complex> amps;
+    std::vector<bitCapIntOcl> offsets;
+    PrepareDisposeState(bits, state, amps, offsets);
+
+    const bitLenInt nLength = qubitCount - (bitLenInt)bits.size();
+
+    if (!stateBuffer) {
+        SetQubitCount(nLength);
+        return ZERO_R1_F;
+    }
+
+    if (doNormalize) {
+        NormalizeState();
+    }
+
+    // The host arrays are copied immediately.
+    BufferPtr ampBuffer =
+        MakeBuffer(CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY, sizeof(complex) * amps.size(), amps.data());
+    BufferPtr offsetBuffer =
+        MakeBuffer(CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY, sizeof(bitCapIntOcl) * offsets.size(), offsets.data());
+
+    EventVecPtr waitVec = ResetWaitEvents();
+    PoolItemPtr poolItem = GetFreePoolItem();
+
+    const size_t sizeDiff = sizeof(complex) * maxQPowerOcl;
+    const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ pow2Ocl(nLength), (bitCapIntOcl)bits.size(), (bitCapIntOcl)amps.size(), 0U,
+        0U, 0U, 0U, 0U, 0U, 0U };
+
+    DISPATCH_WRITE(waitVec, *(poolItem->ulongBuffer), sizeof(bitCapIntOcl) << 2U, bciArgs);
+
+    SetQubitCount(nLength);
+
+    const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
+    const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
+
+    AddAlloc(sizeof(complex) * maxQPowerOcl);
+    std::shared_ptr<complex> nStateVec = AllocStateVec(maxQPowerOcl);
+    BufferPtr nStateBuffer = MakeStateVecBuffer(nStateVec);
+
+    WaitCall(
+        OCL_API_DISPOSESTATE, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, nStateBuffer, ampBuffer, offsetBuffer });
+
+    stateVec = nStateVec;
+    ResetStateBuffer(nStateBuffer);
+
+    SubtractAlloc(sizeDiff);
+
+    // If the norm is approximately 0, then this also zeroes the amplitudes.
+    UpdateRunningNorm();
+    const double nrm = (double)runningNorm;
+    if (nrm <= (double)FP_NORM_EPSILON) {
+        return ZERO_R1_F;
+    }
+
+    if (doNorm) {
+        NormalizeState();
+        QueueSetRunningNorm(ONE_R1_F);
+    }
+
+    return clampProb((real1_f)(nrm / (double)pow2Ocl(bits.size())));
 }
 
 bitLenInt QEngineOCL::Allocate(bitLenInt start, bitLenInt length)
@@ -3436,7 +3501,14 @@ BufferPtr QEngineOCL::MakeStateVecBuffer(std::shared_ptr<complex> nStateVec)
     }
 
     if (nStateVec) {
-        return MakeBuffer(CL_MEM_USE_HOST_PTR | CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl, nStateVec.get());
+        // The buffer must keep its host memory alive: a queued kernel can hold the last reference to the buffer, after
+        // stateVec has already been replaced.
+        BufferPtr buffer =
+            MakeBuffer(CL_MEM_USE_HOST_PTR | CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl, nStateVec.get());
+        return BufferPtr(buffer.get(), [buffer, nStateVec](cl::Buffer*) mutable {
+            buffer.reset();
+            nStateVec.reset();
+        });
     }
 
     return MakeBuffer(CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl);

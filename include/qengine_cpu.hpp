@@ -266,6 +266,8 @@ public:
     real1_f CtrlOrAntiProb(bool controlState, bitLenInt control, bitLenInt target);
     real1_f ProbReg(bitLenInt start, bitLenInt length, const bitCapInt& permutation);
     real1_f ProbMask(const bitCapInt& mask, const bitCapInt& permutation);
+    bool CanDisposeState(const std::vector<bitLenInt>& bits) { return bits.size() < qubitCount; }
+    real1_f DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm = true);
     real1_f ProbParity(const bitCapInt& mask);
     bitCapInt HighestProbAll();
     bitCapInt MAll();

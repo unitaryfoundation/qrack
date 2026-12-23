@@ -1758,6 +1758,67 @@ void QEngineCPU::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& dis
     ResetStateVec(nStateVec);
 }
 
+/// PSEUDO-QUANTUM Post-select a pure state of a register, and dispose of the register
+real1_f QEngineCPU::DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm)
+{
+    std::vector<complex> amps;
+    std::vector<bitCapIntOcl> offsets;
+    PrepareDisposeState(bits, state, amps, offsets);
+
+    const bitLenInt nLength = qubitCount - (bitLenInt)bits.size();
+
+    if (doNormalize) {
+        NormalizeState();
+    }
+    Finish();
+
+    if (!stateVec) {
+        SetQubitCount(nLength);
+        return ZERO_R1_F;
+    }
+
+    const size_t bitCount = bits.size();
+    const size_t ampCount = amps.size();
+    const size_t remainderPower = pow2Cpu(nLength);
+    StateVectorPtr nStateVec = AllocStateVec((bitCapIntOcl)remainderPower);
+    std::vector<double> nrms(GetConcurrencyLevel(), 0.0);
+
+    par_for(0U, remainderPower, [&](const size_t& lcv, const unsigned& cpu) {
+        size_t i = lcv;
+        for (size_t p = 0U; p < bitCount; ++p) {
+            const size_t low = i & ((size_t)offsets[p] - 1U);
+            i = low | ((i ^ low) << 1U);
+        }
+        complex amp = ZERO_CMPLX;
+        for (size_t k = 0U; k < ampCount; ++k) {
+            amp += amps[k] * stateVec->read(i | (size_t)offsets[bitCount + k]);
+        }
+        nStateVec->write(lcv, amp);
+        nrms[cpu] += (double)norm(amp);
+    });
+
+    double nrm = 0.0;
+    for (const double& n : nrms) {
+        nrm += n;
+    }
+
+    SetQubitCount(nLength);
+    ResetStateVec(nStateVec);
+    runningNorm = (real1)nrm;
+
+    if (nrm <= (double)FP_NORM_EPSILON) {
+        ZeroAmplitudes();
+        return ZERO_R1_F;
+    }
+
+    if (doNorm) {
+        NormalizeState();
+        runningNorm = ONE_R1;
+    }
+
+    return clampProb((real1_f)(nrm / (double)pow2Ocl(bitCount)));
+}
+
 /// PSEUDO-QUANTUM Direct measure of bit probability to be in |1> state
 real1_f QEngineCPU::Prob(bitLenInt qubit)
 {

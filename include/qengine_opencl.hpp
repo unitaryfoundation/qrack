@@ -368,6 +368,8 @@ public:
     void Decompose(bitLenInt start, QInterfacePtr dest);
     void Dispose(bitLenInt start, bitLenInt length);
     void Dispose(bitLenInt start, bitLenInt length, const bitCapInt& disposedPerm);
+    bool CanDisposeState(const std::vector<bitLenInt>& bits) { return bits.size() < qubitCount; }
+    real1_f DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm = true);
     using QEngine::Allocate;
     bitLenInt Allocate(bitLenInt start, bitLenInt length);
 

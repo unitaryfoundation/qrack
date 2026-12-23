@@ -102,6 +102,7 @@ if (ENABLE_OPENCL)
             WORKING_DIRECTORY ${INPUT_DIR}
             OUTPUT ${OUTPUT_FILE}
             COMMAND ${XXD_BIN} -i ${INPUT_NAME} > ${OUTPUT_FILE}
+            DEPENDS ${INPUT_FILE}
             COMMENT "Building OpenCL Commands in ${INPUT_FILE}"
             )
         list (APPEND COMPILED_RESOURCES ${OUTPUT_FILE})

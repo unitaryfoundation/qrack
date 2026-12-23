@@ -254,6 +254,13 @@ public:
         engine->Dispose(start, length, disposedPerm);
         SetQubitCount(qubitCount - length);
     }
+    bool CanDisposeState(const std::vector<bitLenInt>& bits) { return engine->CanDisposeState(bits); }
+    real1_f DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm = true)
+    {
+        const real1_f toRet = engine->DisposeState(bits, state, doNorm);
+        SetQubitCount(qubitCount - (bitLenInt)bits.size());
+        return toRet;
+    }
 
     using QEngine::Allocate;
     bitLenInt Allocate(bitLenInt start, bitLenInt length)

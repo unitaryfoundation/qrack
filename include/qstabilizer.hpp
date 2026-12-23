@@ -582,6 +582,7 @@ public:
     /// Get a single basis state amplitude
     complex GetAmplitude(const bitCapInt& perm);
 
+    using QInterface::GetAmplitudes;
     /// Get a single basis state amplitude
     std::vector<complex> GetAmplitudes(std::vector<bitCapInt> perms);
 

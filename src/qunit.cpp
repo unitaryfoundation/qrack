@@ -1233,6 +1233,58 @@ real1_f QUnit::ProbMask(const bitCapInt& mask, const bitCapInt& permutation)
     return clampProb((real1_f)prob);
 }
 
+real1_f QUnit::ForceMState(const std::vector<bitLenInt>& bits, const complex* state)
+{
+    ThrowIfQbIdArrayIsBad(bits, qubitCount, "QUnit::ForceMState qubit index is out-of-bounds!");
+
+    // If all of "bits" are in the same QEngine, along with at least one other qubit, then do this in a single pass.
+    for (const bitLenInt& bit : bits) {
+        ToPermBasis(bit);
+    }
+    QInterfacePtr unit = bits.empty() ? nullptr : shards[bits[0U]].unit;
+    std::vector<bitLenInt> mapped;
+    for (const bitLenInt& bit : bits) {
+        if (!unit || (shards[bit].unit != unit)) {
+            return QInterface::ForceMState(bits, state);
+        }
+        mapped.push_back(shards[bit].mapped);
+    }
+    const QEnginePtr engine = std::dynamic_pointer_cast<QEngine>(unit);
+    if (!engine || (engine->GetQubitCount() <= bits.size()) || !engine->CanDisposeState(mapped)) {
+        return QInterface::ForceMState(bits, state);
+    }
+
+    const real1_f toRet = engine->DisposeState(mapped, state);
+
+    for (const bitLenInt& bit : bits) {
+        shards[bit] = QEngineShard(false, GetNonunitaryPhase());
+    }
+    for (QEngineShard& shard : shards) {
+        if (shard.unit != unit) {
+            continue;
+        }
+        shard.MakeDirty();
+        const bitLenInt orig = shard.mapped;
+        for (const bitLenInt& m : mapped) {
+            if (m < orig) {
+                --(shard.mapped);
+            }
+        }
+    }
+
+    // Convert a lone remaining qubit to a separable shard.
+    if ((toRet > ZERO_R1_F) && (unit->GetQubitCount() == 1U)) {
+        for (bitLenInt i = 0U; i < qubitCount; ++i) {
+            if (shards[i].unit == unit) {
+                ProbBase(i);
+                break;
+            }
+        }
+    }
+
+    return toRet;
+}
+
 bool QUnit::ForceMParity(const bitCapInt& mask, bool result, bool doForce)
 {
     if (mask >= maxQPower) {

@@ -201,6 +201,8 @@ MICROSOFT_QUANTUM_DECL void MCExp(_In_ uintq sid, _In_ uintq n, _In_reads_(n) in
 // measurements
 MICROSOFT_QUANTUM_DECL uintq M(_In_ uintq sid, _In_ uintq q);
 MICROSOFT_QUANTUM_DECL uintq ForceM(_In_ uintq sid, _In_ uintq q, _In_ bool r);
+MICROSOFT_QUANTUM_DECL double ForceMState(_In_ uintq sid, _In_ uintq n, _In_reads_(n) uintq* q, _In_ uintq osid,
+    _In_reads_(n) uintq* oq, _In_ uintq m, _In_reads_(m) uintq* cq, _In_reads_(m) bool* c, _In_ bool isConj);
 MICROSOFT_QUANTUM_DECL uintq MAll(_In_ uintq sid); // DEPRECATED
 MICROSOFT_QUANTUM_DECL void MAllLong(_In_ uintq sid, uintq* r);
 MICROSOFT_QUANTUM_DECL uintq Measure(_In_ uintq sid, _In_ uintq n, _In_reads_(n) int* b, _In_reads_(n) uintq* q);

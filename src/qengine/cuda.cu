@@ -494,6 +494,9 @@ void QEngineCUDA::DispatchQueue()
     case OCL_API_DISPOSE:
         CUDA_KERNEL_3(dispose, qCudaCmplx, bitCapIntOcl, qCudaCmplx);
         break;
+    case OCL_API_DISPOSESTATE:
+        CUDA_KERNEL_5(disposestate, qCudaCmplx, bitCapIntOcl, qCudaCmplx, qCudaCmplx, bitCapIntOcl);
+        break;
     case OCL_API_PROB:
         CUDA_KERNEL_3(prob, qCudaCmplx, bitCapIntOcl, qCudaReal1);
         break;
@@ -1638,6 +1641,69 @@ void QEngineCUDA::Dispose(bitLenInt start, bitLenInt length, const bitCapInt& di
     ResetStateBuffer(nStateBuffer);
 
     SubtractAlloc(sizeDiff);
+}
+
+real1_f QEngineCUDA::DisposeState(const std::vector<bitLenInt>& bits, const complex* state, bool doNorm)
+{
+    std::vector<complex> amps;
+    std::vector<bitCapIntOcl> offsets;
+    PrepareDisposeState(bits, state, amps, offsets);
+
+    const bitLenInt nLength = qubitCount - (bitLenInt)bits.size();
+
+    if (!stateBuffer) {
+        SetQubitCount(nLength);
+        return ZERO_R1_F;
+    }
+
+    if (doNormalize) {
+        NormalizeState();
+    }
+
+    // The host arrays are copied immediately.
+    BufferPtr ampBuffer =
+        MakeBuffer(CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY, sizeof(complex) * amps.size(), amps.data());
+    BufferPtr offsetBuffer =
+        MakeBuffer(CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY, sizeof(bitCapIntOcl) * offsets.size(), offsets.data());
+
+    PoolItemPtr poolItem = GetFreePoolItem();
+
+    const size_t sizeDiff = sizeof(complex) * maxQPowerOcl;
+    const bitCapIntOcl bciArgs[BCI_ARG_LEN]{ pow2Ocl(nLength), (bitCapIntOcl)bits.size(), (bitCapIntOcl)amps.size(), 0U,
+        0U, 0U, 0U, 0U, 0U, 0U };
+
+    DISPATCH_WRITE(poolItem->ulongBuffer, sizeof(bitCapIntOcl) << 2U, bciArgs);
+
+    SetQubitCount(nLength);
+
+    const size_t ngc = FixWorkItemCount(maxQPowerOcl, nrmGroupCount);
+    const size_t ngs = FixGroupSize(ngc, nrmGroupSize);
+
+    AddAlloc(sizeof(complex) * maxQPowerOcl);
+    std::shared_ptr<complex> nStateVec = AllocStateVec(maxQPowerOcl);
+    BufferPtr nStateBuffer = MakeStateVecBuffer(nStateVec);
+
+    WaitCall(
+        OCL_API_DISPOSESTATE, ngc, ngs, { stateBuffer, poolItem->ulongBuffer, nStateBuffer, ampBuffer, offsetBuffer });
+
+    stateVec = nStateVec;
+    ResetStateBuffer(nStateBuffer);
+
+    SubtractAlloc(sizeDiff);
+
+    // If the norm is approximately 0, then this also zeroes the amplitudes.
+    UpdateRunningNorm();
+    const double nrm = (double)runningNorm;
+    if (nrm <= (double)FP_NORM_EPSILON) {
+        return ZERO_R1_F;
+    }
+
+    if (doNorm) {
+        NormalizeState();
+        QueueSetRunningNorm(ONE_R1_F);
+    }
+
+    return clampProb((real1_f)(nrm / (double)pow2Ocl(bits.size())));
 }
 
 bitLenInt QEngineCUDA::Allocate(bitLenInt start, bitLenInt length)
@@ -3364,7 +3430,14 @@ BufferPtr QEngineCUDA::MakeStateVecBuffer(std::shared_ptr<complex> nStateVec)
     }
 
     if (nStateVec) {
-        return MakeBuffer(CL_MEM_USE_HOST_PTR | CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl, nStateVec.get());
+        // The buffer must keep its host memory alive: a queued kernel can hold the last reference to the buffer, after
+        // stateVec has already been replaced.
+        BufferPtr buffer =
+            MakeBuffer(CL_MEM_USE_HOST_PTR | CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl, nStateVec.get());
+        return BufferPtr(buffer.get(), [buffer, nStateVec](void*) mutable {
+            buffer.reset();
+            nStateVec.reset();
+        });
     }
 
     return MakeBuffer(CL_MEM_READ_WRITE, sizeof(complex) * maxQPowerOcl);

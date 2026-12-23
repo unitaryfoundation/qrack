@@ -2542,6 +2542,31 @@ public:
     /** Measure bits with indices in array, and return a mask of the results */
     virtual bitCapInt ForceM(const std::vector<bitLenInt>& bits, const std::vector<bool>& values, bool doApply = true);
 
+    /**
+     * PSEUDO-QUANTUM - Post-select an arbitrary pure state of a register
+     *
+     * Project the qubits listed in "bits" onto the pure state given by "state", an array of 2^bits.size() amplitudes
+     * with the first of "bits" as the least significant. ("state" does not need to be normalized.) Afterward, "bits"
+     * are reset to |0>, separable from the rest of the simulator, which is in the (normalized) post-selected state.
+     *
+     * Besides "state" itself, this needs no additional state vector memory. The entangled representation shrinks by
+     * half with each qubit, so the total cost is about that of 2 single-qubit gates, plus 2 passes for probability and
+     * normalization, on the original width.
+     *
+     * \return The probability of the post-selected outcome. If this is 0, then the outcome was impossible, and the
+     * simulator state should be discarded.
+     */
+    virtual real1_f ForceMState(const std::vector<bitLenInt>& bits, const complex* state);
+
+    /**
+     * PSEUDO-QUANTUM - Get the amplitudes of a register, for fixed values of all other qubits
+     *
+     * "outputState" receives the (not normalized) 2^bits.size() amplitudes of the qubits listed in "bits", with the
+     * first of "bits" as the least significant, given that all other qubits have the values in "perm". (Any of "bits"
+     * that are set in "perm" are ignored.)
+     */
+    virtual void GetAmplitudes(const std::vector<bitLenInt>& bits, const bitCapInt& perm, complex* outputState);
+
     /** Swap values of two bits in register */
     virtual void Swap(bitLenInt qubit1, bitLenInt qubit2);
 

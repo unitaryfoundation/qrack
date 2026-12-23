@@ -2385,6 +2385,66 @@ MICROSOFT_QUANTUM_DECL uintq ForceM(_In_ uintq sid, _In_ uintq q, _In_ bool r)
 }
 
 /**
+ * (External API) PSEUDO-QUANTUM: Post-select the "n" qubits "q" of simulator "sid" on the state that the "n" qubits
+ * "oq" of simulator "osid" have, given that the "m" qubits "cq" of "osid" have the values "c", (and that any other
+ * qubits of "osid" are |0>). If "isConj" is true, then the complex conjugate of that state is used, which contracts the
+ * two registers. Returns the probability of the outcome. Afterward, "q" are |0>, and "osid" is unchanged.
+ */
+MICROSOFT_QUANTUM_DECL double ForceMState(_In_ uintq sid, _In_ uintq n, _In_reads_(n) uintq* q, _In_ uintq osid,
+    _In_reads_(n) uintq* oq, _In_ uintq m, _In_reads_(m) uintq* cq, _In_reads_(m) bool* c, _In_ bool isConj)
+{
+    if ((sid >= simulators.size()) || (osid >= simulators.size()) || (sid == osid)) {
+        std::cout << "Invalid argument: ForceMState() needs two different, valid simulator IDs!" << std::endl;
+        metaError = 2;
+        return 0.0;
+    }
+
+    QInterfacePtr simulator = simulators[sid];
+    QInterfacePtr other = simulators[osid];
+    if (!simulator || !other) {
+        std::cout << "Invalid argument: simulator ID not found!" << std::endl;
+        metaError = 2;
+        return 0.0;
+    }
+
+    std::unique_lock<std::mutex> metaLock(metaOperationMutex, std::defer_lock);
+    std::unique_lock<std::mutex> simulatorLock(simulatorMutexes[simulator.get()], std::defer_lock);
+    std::unique_lock<std::mutex> otherLock(simulatorMutexes[other.get()], std::defer_lock);
+    std::lock(metaLock, simulatorLock, otherLock);
+    metaLock.unlock();
+
+    try {
+        std::vector<bitLenInt> bits(n);
+        std::vector<bitLenInt> oBits(n);
+        for (uintq i = 0U; i < n; ++i) {
+            bits[i] = GetSimShardId(simulator, q[i]);
+            oBits[i] = GetSimShardId(other, oq[i]);
+        }
+        bitCapInt perm = ZERO_BCI;
+        for (uintq i = 0U; i < m; ++i) {
+            if (c[i]) {
+                bi_or_ip(&perm, pow2(GetSimShardId(other, cq[i])));
+            }
+        }
+
+        std::vector<complex> state((size_t)pow2Ocl(n));
+        other->GetAmplitudes(oBits, perm, state.data());
+        if (isConj) {
+            for (complex& amp : state) {
+                amp = conj(amp);
+            }
+        }
+
+        return (double)simulator->ForceMState(bits, state.data());
+    } catch (const std::exception& ex) {
+        simulatorErrors[sid] = 1;
+        std::cout << ex.what() << std::endl;
+
+        return (double)REAL1_DEFAULT_ARG;
+    }
+}
+
+/**
  * (External API, DEPRECATED) Measure all bits separately in |0>/|1> basis, and return the result in low-to-high order
  * corresponding with first-to-last in original order of allocation.
  */

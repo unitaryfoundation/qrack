@@ -260,6 +260,84 @@ bitCapInt QInterface::ForceM(const std::vector<bitLenInt>& bits, const std::vect
     return MultiShotMeasureMask(qPowers, 1).begin()->first;
 }
 
+/// Post-select an arbitrary pure state of a register
+real1_f QInterface::ForceMState(const std::vector<bitLenInt>& bits, const complex* state)
+{
+    ThrowIfQbIdArrayIsBad(bits, qubitCount, "QInterface::ForceMState qubit index is out-of-bounds!");
+
+    bitCapIntOcl stateLen = pow2Ocl(bits.size());
+    double nrm = 0.0;
+    for (bitCapIntOcl i = 0U; i < stateLen; ++i) {
+        nrm += (double)norm(state[i]);
+    }
+    if (!(nrm > 0.0)) {
+        throw std::invalid_argument("QInterface::ForceMState target state has no amplitude!");
+    }
+
+    // Rotate the target state to |0>, one qubit at a time, multiplexed on the qubits that remain. The target amplitude
+    // is only ever carried by the |0> branch, so each qubit can be post-selected and separated immediately.
+    std::vector<complex> remaining(state, state + stateLen);
+    double toRet = 1.0;
+    for (size_t b = 0U; b < bits.size(); ++b) {
+        stateLen >>= 1U;
+        std::unique_ptr<complex[]> mtrxs(new complex[stateLen << 2U]);
+        for (bitCapIntOcl i = 0U; i < stateLen; ++i) {
+            const complex a0 = remaining[i << 1U];
+            const complex a1 = remaining[(i << 1U) | 1U];
+            const real1 r = (real1)sqrt((double)norm(a0) + (double)norm(a1));
+            complex* m = mtrxs.get() + (i << 2U);
+            if (r > ZERO_R1) {
+                m[0U] = conj(a0) / r;
+                m[1U] = conj(a1) / r;
+                m[2U] = -a1 / r;
+                m[3U] = a0 / r;
+            } else {
+                m[0U] = ONE_CMPLX;
+                m[1U] = ZERO_CMPLX;
+                m[2U] = ZERO_CMPLX;
+                m[3U] = ONE_CMPLX;
+            }
+            remaining[i] = complex(r, ZERO_R1);
+        }
+
+        const std::vector<bitLenInt> controls(bits.begin() + b + 1U, bits.end());
+        UniformlyControlledSingleBit(controls, bits[b], mtrxs.get());
+
+        const double p = 1.0 - (double)Prob(bits[b]);
+        if (p <= (double)FP_NORM_EPSILON) {
+            return ZERO_R1_F;
+        }
+        toRet *= p;
+        ForceM(bits[b], false);
+    }
+
+    return (real1_f)toRet;
+}
+
+/// Get the amplitudes of a register, for fixed values of all other qubits
+void QInterface::GetAmplitudes(const std::vector<bitLenInt>& bits, const bitCapInt& perm, complex* outputState)
+{
+    ThrowIfQbIdArrayIsBad(bits, qubitCount, "QInterface::GetAmplitudes qubit index is out-of-bounds!");
+
+    bitCapInt base = perm;
+    for (const bitLenInt& bit : bits) {
+        if (bi_and_1(base >> bit)) {
+            bi_xor_ip(&base, pow2(bit));
+        }
+    }
+
+    const bitCapIntOcl stateLen = pow2Ocl(bits.size());
+    for (bitCapIntOcl i = 0U; i < stateLen; ++i) {
+        bitCapInt p = base;
+        for (size_t b = 0U; b < bits.size(); ++b) {
+            if ((i >> b) & 1U) {
+                bi_or_ip(&p, pow2(bits[b]));
+            }
+        }
+        outputState[i] = GetAmplitude(p);
+    }
+}
+
 /// Returns probability of permutation of the register
 real1_f QInterface::ProbReg(bitLenInt start, bitLenInt length, const bitCapInt& permutation)
 {

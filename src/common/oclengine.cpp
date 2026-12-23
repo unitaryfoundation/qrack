@@ -96,6 +96,7 @@ const std::vector<OCLKernelHandle> OCLEngine::kernelHandles{
     OCLKernelHandle(OCL_API_DECOMPOSEAMP, "decomposeamp"),
     OCLKernelHandle(OCL_API_DISPOSEPROB, "disposeprob"),
     OCLKernelHandle(OCL_API_DISPOSE, "dispose"),
+    OCLKernelHandle(OCL_API_DISPOSESTATE, "disposestate"),
     OCLKernelHandle(OCL_API_PROB, "prob"),
     OCLKernelHandle(OCL_API_CPROB, "cprob"),
     OCLKernelHandle(OCL_API_PROBREG, "probreg"),

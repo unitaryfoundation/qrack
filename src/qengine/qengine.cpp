@@ -74,6 +74,46 @@ void QEngine::UCMtrx(
     Apply2x2(controlMask, fullMask, mtrx, controls.size() + 1U, qPowersSorted.get(), false);
 }
 
+void QEngine::PrepareDisposeState(const std::vector<bitLenInt>& bits, const complex* state, std::vector<complex>& amps,
+    std::vector<bitCapIntOcl>& offsets)
+{
+    ThrowIfQbIdArrayIsBad(bits, qubitCount, "QEngine::DisposeState qubit index is out-of-bounds!");
+    if (bits.empty() || (bits.size() >= qubitCount)) {
+        throw std::invalid_argument("QEngine::DisposeState must dispose at least 1 qubit and leave at least 1 qubit!");
+    }
+
+    const bitCapIntOcl stateLen = pow2Ocl(bits.size());
+    double nrm = 0.0;
+    for (bitCapIntOcl k = 0U; k < stateLen; ++k) {
+        nrm += (double)norm(state[k]);
+    }
+    if (!(nrm > 0.0)) {
+        throw std::invalid_argument("QEngine::DisposeState target state has no amplitude!");
+    }
+
+    // The probability of the outcome is typically about 1 / stateLen, so this keeps the result well above the norms
+    // that would be rounded to 0.
+    const real1 scale = (real1)sqrt((double)stateLen / nrm);
+
+    offsets.resize(bits.size());
+    std::transform(bits.begin(), bits.end(), offsets.begin(), pow2Ocl);
+    std::sort(offsets.begin(), offsets.end());
+
+    for (bitCapIntOcl k = 0U; k < stateLen; ++k) {
+        if (norm(state[k]) <= ZERO_R1) {
+            continue;
+        }
+        bitCapIntOcl offset = 0U;
+        for (size_t b = 0U; b < bits.size(); ++b) {
+            if ((k >> b) & 1U) {
+                offset |= pow2Ocl(bits[b]);
+            }
+        }
+        amps.push_back(scale * conj(state[k]));
+        offsets.push_back(offset);
+    }
+}
+
 /// PSEUDO-QUANTUM - Acts like a measurement gate, except with a specified forced result.
 bool QEngine::ForceM(bitLenInt qubit, bool result, bool doForce, bool doApply)
 {
