@@ -764,7 +764,7 @@ void QUnitClifford::MultiShotMeasureMask(
     std::map<bitCapInt, int>::iterator it = results.begin();
     while (it != results.end() && (j < shots)) {
         for (int i = 0; i < it->second; ++i) {
-            shotsArray[j] = (bitCapIntOcl)it->first;
+            shotsArray[j] = (uint64_t)it->first;
             ++j;
         }
 

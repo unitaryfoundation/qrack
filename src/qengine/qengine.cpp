@@ -644,7 +644,7 @@ void QEngine::MultiShotMeasureMask(
         genVec.emplace_back(rd());
     }
 
-    par_for(0, shots, [&](const size_t& shot, const unsigned& cpu) { shotsArray[shot] = (unsigned)dist(genVec[cpu]); });
+    par_for(0, shots, [&](const size_t& shot, const unsigned& cpu) { shotsArray[shot] = (uint64_t)dist(genVec[cpu]); });
 }
 
 } // namespace Qrack

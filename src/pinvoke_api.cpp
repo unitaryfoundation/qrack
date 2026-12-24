@@ -730,6 +730,22 @@ bitCapInt _combineA(uintq na, const uintq* a)
 #endif
 }
 
+// Write a permutation as 64-bit words, from low to high. (The external API is always in 64-bit words, whatever the
+// width of "bitCapIntOcl.")
+static void PackWords(bitCapInt perm, bitLenInt qubitCount, uintq* r)
+{
+#if QBCAPPOW < 7
+    r[0U] = (uint64_t)perm;
+#else
+    const size_t words = (qubitCount + 63U) / 64U;
+    const bitCapInt mask = pow2(64U) - 1U;
+    for (size_t w = 0U; w < words; ++w) {
+        r[w] = (uint64_t)(perm & mask);
+        perm = perm >> 64U;
+    }
+#endif
+}
+
 extern "C" {
 
 /**
@@ -2469,18 +2485,7 @@ MICROSOFT_QUANTUM_DECL void MAllLong(_In_ uintq sid, uintq* r)
 {
     SIMULATOR_LOCK_GUARD_VOID(sid)
     try {
-#if QBCAPPOW <= UINTPOW
-        r[0U] = (bitCapIntOcl)(simulator->MAll());
-#else
-        bitCapInt _r = simulator->MAll();
-        constexpr bitLenInt bitsPerWord = (bitLenInt)(sizeof(bitCapIntOcl) << 3U);
-        const bitLenInt maxWords = (simulator->GetQubitCount() + bitsPerWord - 1) / bitsPerWord;
-        const bitCapInt mask = pow2(bitsPerWord) - 1U;
-        for (bitLenInt w = 0U; w < maxWords; ++w) {
-            r[w] = (bitCapIntOcl)(mask & _r);
-            _r = _r >> bitsPerWord;
-        }
-#endif
+        PackWords(simulator->MAll(), simulator->GetQubitCount(), r);
     } catch (const std::exception& ex) {
         simulatorErrors[sid] = 1;
         std::cout << ex.what() << std::endl;
@@ -2868,18 +2873,7 @@ MICROSOFT_QUANTUM_DECL void HighestProbAll(_In_ uintq sid, uintq* r)
 {
     SIMULATOR_LOCK_GUARD_VOID(sid)
     try {
-#if QBCAPPOW <= UINTPOW
-        r[0U] = (bitCapIntOcl)(simulator->HighestProbAll());
-#else
-        bitCapInt _r = simulator->HighestProbAll();
-        constexpr bitLenInt bitsPerWord = (bitLenInt)(sizeof(bitCapIntOcl) << 3U);
-        const bitLenInt maxWords = (simulator->GetQubitCount() + bitsPerWord - 1) / bitsPerWord;
-        const bitCapInt mask = pow2(bitsPerWord) - 1U;
-        for (bitLenInt w = 0U; w < maxWords; ++w) {
-            r[w] = (bitCapIntOcl)(mask & _r);
-            _r = _r >> bitsPerWord;
-        }
-#endif
+        PackWords(simulator->HighestProbAll(), simulator->GetQubitCount(), r);
     } catch (const std::exception& ex) {
         simulatorErrors[sid] = 1;
         std::cout << ex.what() << std::endl;
@@ -2893,23 +2887,12 @@ MICROSOFT_QUANTUM_DECL void HighestProbAllN(_In_ uintq sid, _In_ uintq n, uintq*
 {
     SIMULATOR_LOCK_GUARD_VOID(sid)
     try {
-#if QBCAPPOW <= UINTPOW
         const std::vector<bitCapInt> _r = simulator->HighestProbAll(n);
-        for (size_t i = 0U; i < n; ++i) {
-            r[i] = (bitCapIntOcl)(_r[i]);
+        const bitLenInt qubitCount = simulator->GetQubitCount();
+        const size_t words = (qubitCount + 63U) / 64U;
+        for (size_t i = 0U; i < _r.size(); ++i) {
+            PackWords(_r[i], qubitCount, r + (i * words));
         }
-#else
-        std::vector<bitCapInt> _r = simulator->HighestProbAll(n);
-        constexpr bitLenInt bitsPerWord = (bitLenInt)(sizeof(bitCapIntOcl) << 3U);
-        const bitLenInt maxWords = (simulator->GetQubitCount() + bitsPerWord - 1) / bitsPerWord;
-        const bitCapInt mask = pow2(bitsPerWord) - 1U;
-        for (size_t i = 0U; i < n; ++i) {
-            for (bitLenInt w = 0U; w < maxWords; ++w) {
-                r[(i * maxWords) + w] = (bitCapIntOcl)(mask & _r[i]);
-                _r[i] = _r[i] >> bitsPerWord;
-            }
-        }
-#endif
     } catch (const std::exception& ex) {
         simulatorErrors[sid] = 1;
         std::cout << ex.what() << std::endl;

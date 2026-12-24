@@ -1883,7 +1883,7 @@ void QUnit::MultiShotMeasureMask(const std::vector<bitCapInt>& qPowers, unsigned
     std::map<bitCapInt, int>::iterator it = results.begin();
     while (it != results.end() && (j < shots)) {
         for (int i = 0; i < it->second; ++i) {
-            shotsArray[j] = (unsigned)(bitCapIntOcl)it->first;
+            shotsArray[j] = (uint64_t)it->first;
             ++j;
         }
 

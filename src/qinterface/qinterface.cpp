@@ -907,7 +907,7 @@ void QInterface::MultiShotMeasureMask(
     }
 
     par_for(0U, shots, [&](const bitCapIntOcl& shot, const unsigned& cpu) {
-        shotsArray[shot] = (unsigned)(bitCapIntOcl)SampleClone(qPowers);
+        shotsArray[shot] = (uint64_t)SampleClone(qPowers);
     });
 }
 

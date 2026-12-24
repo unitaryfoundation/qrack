@@ -1872,7 +1872,7 @@ void QStabilizerHybrid::MultiShotMeasureMask(
 
     if (!IsProbBuffered()) {
         return par_for(0U, shots, [&](const bitCapIntOcl& shot, const unsigned& cpu) {
-            shotsArray[shot] = (bitCapIntOcl)SampleClone(qPowers);
+            shotsArray[shot] = (uint64_t)SampleClone(qPowers);
         });
     }
 
@@ -1884,12 +1884,12 @@ void QStabilizerHybrid::MultiShotMeasureMask(
     if (isApprox) {
         ConcatAncillaeAngles(angles);
         return par_for(0U, shots, [&](const bitCapIntOcl& shot, const unsigned& cpu) {
-            shotsArray[shot] = (bitCapIntOcl)SampleCloneNC(qPowers, angles);
+            shotsArray[shot] = (uint64_t)SampleCloneNC(qPowers, angles);
         });
     }
 
     std::vector<real1_f> rng = GenerateShotProbs(shots);
-    const auto shotFunc = [&](bitCapInt sample, unsigned shot) { shotsArray[shot] = (bitCapIntOcl)sample; };
+    const auto shotFunc = [&](bitCapInt sample, unsigned shot) { shotsArray[shot] = (uint64_t)sample; };
     real1 partProb = ZERO_R1;
     bitCapInt d = ZERO_BCI;
 
