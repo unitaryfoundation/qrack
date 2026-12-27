@@ -4894,6 +4894,71 @@ TEST_CASE_METHOD(QInterfaceTestFixture, "test_mulmodnout")
     REQUIRE_THAT(qftReg, HasProbability(0, 16, 126 | (5 << 8)));
 }
 
+TEST_CASE("test_mulmodnout_identity")
+{
+    // Multiplying by 1 copies the input, and by 0 leaves 0, for classical and superposed input, on every engine.
+    for (const QInterfaceEngine& eng : std::vector<QInterfaceEngine>{ QINTERFACE_CPU, QINTERFACE_QUNIT }) {
+        for (bitCapIntOcl a = 0U; a < 4U; ++a) {
+            for (int isSuper = 0; isSuper < 2; ++isSuper) {
+                QInterfacePtr q =
+                    CreateQuantumInterface(std::vector<QInterfaceEngine>{ eng, QINTERFACE_CPU }, 6U, 5U | (3U << 3U));
+                if (isSuper) {
+                    q->H(1U);
+                }
+                q->MULModNOut(a, 7U, 0U, 3U, 3U);
+                for (const bitCapIntOcl& x : std::vector<bitCapIntOcl>{ 5U, 7U }) {
+                    const real1_f p = isSuper ? (ONE_R1_F / 2) : ((x == 5U) ? ONE_R1_F : ZERO_R1_F);
+                    REQUIRE_FLOAT((real1_f)q->ProbAll(x | (((a * x) % 7U) << 3U)), p);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("test_pauli_all_identities")
+{
+    // PyQrack issue #49: every Pauli string, with any number of identities, against the exact expectation value
+    const bitLenInt n = 3U;
+    const std::vector<Pauli> ops{ PauliI, PauliX, PauliY, PauliZ };
+    for (const QInterfaceEngine& eng : std::vector<QInterfaceEngine>{
+             QINTERFACE_CPU, QINTERFACE_QUNIT, QINTERFACE_STABILIZER, QINTERFACE_QUNIT_CLIFFORD }) {
+        for (int circuit = 0; circuit < 3; ++circuit) {
+            QInterfacePtr q = CreateQuantumInterface(std::vector<QInterfaceEngine>{ eng, QINTERFACE_CPU }, n, 2U);
+            QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, 2U);
+            for (const QInterfacePtr& s : std::vector<QInterfacePtr>{ q, ref }) {
+                if (circuit) {
+                    s->H(0U);
+                    s->S(0U);
+                }
+                if (circuit > 1) {
+                    s->CNOT(0U, 2U);
+                }
+            }
+            for (size_t c = 0U; c < 64U; ++c) {
+                const std::vector<Pauli> p{ ops[c & 3U], ops[(c >> 2U) & 3U], ops[c >> 4U] };
+                // <psi|P|psi>
+                QInterfacePtr r = ref->Clone();
+                for (bitLenInt i = 0U; i < n; ++i) {
+                    if (p[i] == PauliX) {
+                        r->X(i);
+                    } else if (p[i] == PauliY) {
+                        r->Y(i);
+                    } else if (p[i] == PauliZ) {
+                        r->Z(i);
+                    }
+                }
+                complex e = ZERO_CMPLX;
+                for (bitCapIntOcl x = 0U; x < 8U; ++x) {
+                    e += conj(ref->GetAmplitude(x)) * r->GetAmplitude(x);
+                }
+                const real1_f ex = (real1_f)real(e);
+                REQUIRE_FLOAT(q->ExpectationPauliAll({ 0U, 1U, 2U }, p), ex);
+                REQUIRE_FLOAT(q->VariancePauliAll({ 0U, 1U, 2U }, p), ONE_R1_F - ex * ex);
+            }
+        }
+    }
+}
+
 TEST_CASE_METHOD(QInterfaceTestFixture, "test_imulmodnout")
 {
     qftReg->SetPermutation(65 | (69 << 8));

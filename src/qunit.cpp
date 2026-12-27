@@ -3337,7 +3337,7 @@ void QUnit::MULModNOut(
         throw std::invalid_argument("QUnit::MUL outStart range is out-of-bounds!");
     }
 
-    if (bi_compare_1(toMod) == 0) {
+    if (bi_compare_0(toMod) == 0) {
         return SetReg(outStart, length, ZERO_BCI);
     }
 

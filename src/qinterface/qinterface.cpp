@@ -557,7 +557,7 @@ real1_f QInterface::ExpVarUnitaryAll(bool isExp, const std::vector<bitLenInt>& b
     const std::vector<std::shared_ptr<complex>>& basisOps, std::vector<real1_f> eigenVals)
 {
     if (bits.empty()) {
-        return ONE_R1;
+        return isExp ? ONE_R1_F : ZERO_R1_F;
     }
 
     if (eigenVals.empty()) {
@@ -590,7 +590,7 @@ real1_f QInterface::ExpVarUnitaryAll(bool isExp, const std::vector<bitLenInt>& b
     const std::vector<real1_f>& basisOps, std::vector<real1_f> eigenVals)
 {
     if (bits.empty()) {
-        return ONE_R1;
+        return isExp ? ONE_R1_F : ZERO_R1_F;
     }
 
     if (eigenVals.empty()) {
@@ -707,7 +707,7 @@ real1_f QInterface::VarianceFloatsFactorized(const std::vector<bitLenInt>& bits,
         "bounds!");
 
     if (bits.empty()) {
-        return ONE_R1;
+        return ZERO_R1_F;
     }
 
     const real1_f mean = ExpectationFloatsFactorized(bits, weights);
@@ -728,7 +728,8 @@ real1_f QInterface::VarianceFloatsFactorized(const std::vector<bitLenInt>& bits,
         for (size_t p = 0U; p < bits.size(); ++p) {
             weight *= (bi_compare_0(lcv & bitPowers[p]) == 0) ? weights[p << 1U] : weights[(p << 1U) | 1U];
         }
-        expectation += (weight - mean) * ProbAll(lcv);
+        const real1_f diff = weight - mean;
+        expectation += diff * diff * ProbAll(lcv);
     }
 
     return expectation;
@@ -736,8 +737,8 @@ real1_f QInterface::VarianceFloatsFactorized(const std::vector<bitLenInt>& bits,
 
 real1_f QInterface::VariancePauliAll(std::vector<bitLenInt> bits, std::vector<Pauli> paulis)
 {
-    for (size_t i = 0U; i < bits.size(); ++i) {
-        const size_t j = bits.size() - (i + 1U);
+    // Count down by index: erasing changes bits.size().
+    for (size_t j = bits.size(); j-- > 0U;) {
         if (paulis[j] == PauliI) {
             bits.erase(bits.begin() + j);
             paulis.erase(paulis.begin() + j);
@@ -745,7 +746,7 @@ real1_f QInterface::VariancePauliAll(std::vector<bitLenInt> bits, std::vector<Pa
     }
 
     if (bits.empty()) {
-        return ONE_R1;
+        return ZERO_R1_F;
     }
 
     std::vector<real1_f> eigenVals;
@@ -792,8 +793,8 @@ real1_f QInterface::VariancePauliAll(std::vector<bitLenInt> bits, std::vector<Pa
 
 real1_f QInterface::ExpectationPauliAll(std::vector<bitLenInt> bits, std::vector<Pauli> paulis)
 {
-    for (size_t i = 0U; i < bits.size(); ++i) {
-        const size_t j = bits.size() - (i + 1U);
+    // Count down by index: erasing changes bits.size().
+    for (size_t j = bits.size(); j-- > 0U;) {
         if (paulis[j] == PauliI) {
             bits.erase(bits.begin() + j);
             paulis.erase(paulis.begin() + j);
@@ -801,7 +802,7 @@ real1_f QInterface::ExpectationPauliAll(std::vector<bitLenInt> bits, std::vector
     }
 
     if (bits.empty()) {
-        return ONE_R1;
+        return ONE_R1_F;
     }
 
     std::vector<real1_f> eigenVals;

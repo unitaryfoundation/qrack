@@ -105,18 +105,19 @@ real1_f QUnitClifford::ExpVarFloatsFactorized(
         weightMap[shard.unit].push_back(weights[(i << 1U) | 1U]);
     }
 
-    real1_f expectation = ZERO_R1;
-    if (isExp) {
-        for (const auto& p : qubitMap) {
-            expectation += p.first->ExpectationFloatsFactorized(p.second, weightMap[p.first]);
-        }
-    } else {
-        for (const auto& p : qubitMap) {
-            expectation += p.first->VarianceFloatsFactorized(p.second, weightMap[p.first]);
+    // The weights of a permutation multiply, and separate units are independent, so moments multiply across units.
+    real1_f mean = ONE_R1_F;
+    real1_f meanSqr = ONE_R1_F;
+    for (const auto& p : qubitMap) {
+        const std::vector<real1_f>& w = weightMap[p.first];
+        const real1_f m = p.first->ExpectationFloatsFactorized(p.second, w);
+        mean *= m;
+        if (!isExp) {
+            meanSqr *= p.first->VarianceFloatsFactorized(p.second, w) + m * m;
         }
     }
 
-    return expectation;
+    return isExp ? mean : (meanSqr - mean * mean);
 }
 
 real1_f QUnitClifford::ProbPermRdm(const bitCapInt& perm, bitLenInt ancillaeStart)
