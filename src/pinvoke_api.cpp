@@ -4577,9 +4577,127 @@ MICROSOFT_QUANTUM_DECL void qbridge_iswap(_In_ uintq bid, _In_ uintq q1,
 MICROSOFT_QUANTUM_DECL void qbridge_adjiswap(_In_ uintq bid, _In_ uintq q1,
     _In_ uintq q2){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->IISwap((bitLenInt)q1, (bitLenInt)q2)) }
 
-MICROSOFT_QUANTUM_DECL void qbridge_fsim(
-    _In_ uintq bid, _In_ double theta, _In_ double phi, _In_ uintq q1, _In_ uintq q2){ QBRIDGE_LOCK_GUARD_VOID(bid)
-        QBRIDGE_TRY(bid, bridge->FSim((real1_f)theta, (real1_f)phi, (bitLenInt)q1, (bitLenInt)q2)) }
+MICROSOFT_QUANTUM_DECL
+    void qbridge_fsim(_In_ uintq bid, _In_ double theta, _In_ double phi, _In_ uintq q1, _In_ uintq q2)
+{
+    QBRIDGE_LOCK_GUARD_VOID(bid)
+    QBRIDGE_TRY(bid, bridge->FSim((real1_f)theta, (real1_f)phi, (bitLenInt)q1, (bitLenInt)q2))
+}
+
+static std::vector<bitLenInt> _qbridge_list(uintq n, const uintq* q)
+{
+    std::vector<bitLenInt> v(n);
+    for (uintq i = 0U; i < n; ++i) {
+        v[i] = (bitLenInt)q[i];
+    }
+    return v;
+}
+
+MICROSOFT_QUANTUM_DECL void qbridge_ucmtrx(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_reads_(8) double* m, _In_ uintq q, _In_ uintq p)
+{
+    QBRIDGE_LOCK_GUARD_VOID(bid)
+    const complex mtrx[4U]{ complex((real1)m[0U], (real1)m[1U]), complex((real1)m[2U], (real1)m[3U]),
+        complex((real1)m[4U], (real1)m[5U]), complex((real1)m[6U], (real1)m[7U]) };
+    QBRIDGE_TRY(bid, bridge->UCMtrx(_qbridge_list(nc, c), mtrx, (bitLenInt)q, p))
+}
+
+MICROSOFT_QUANTUM_DECL void qbridge_multiplex1_mtrx(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q, _In_ double* m)
+{
+    QBRIDGE_LOCK_GUARD_VOID(bid)
+    const bitCapIntOcl componentCount = 4U * pow2Ocl(nc);
+    std::unique_ptr<complex[]> mtrxs(new complex[componentCount]);
+    _darray_to_creal1_array(m, componentCount, mtrxs.get());
+    QBRIDGE_TRY(bid, bridge->UniformlyControlledSingleBit(_qbridge_list(nc, c), (bitLenInt)q, mtrxs.get()))
+}
+
+MICROSOFT_QUANTUM_DECL void qbridge_cswap(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q1, _In_ uintq q2){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge -> CSwap(_qbridge_list(nc, c), (bitLenInt)q1, (bitLenInt)q2)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_acswap(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q1, _In_ uintq q2){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->AntiCSwap(_qbridge_list(nc, c), (bitLenInt)q1, (bitLenInt)q2)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_phase_parity(
+    _In_ uintq bid, _In_ double lambda, _In_ uintq n, _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->PhaseParity((real1_f)lambda, _qbridge_list(n, q))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_qft(_In_ uintq bid, _In_ uintq n,
+    _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->QFTR(_qbridge_list(n, q))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_iqft(_In_ uintq bid, _In_ uintq n,
+    _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->IQFTR(_qbridge_list(n, q))) }
+
+#if ENABLE_ALU
+MICROSOFT_QUANTUM_DECL void qbridge_add(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq n,
+    _In_reads_(n)
+        uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->INC(_combineA(na, a), _qbridge_list(n, q))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_sub(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq n,
+    _In_reads_(n)
+        uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->DEC(_combineA(na, a), _qbridge_list(n, q))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_adds(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq s,
+    _In_ uintq n, _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->INCS(_combineA(na, a), _qbridge_list(n, q), (bitLenInt)s)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_subs(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq s,
+    _In_ uintq n, _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->DECS(_combineA(na, a), _qbridge_list(n, q), (bitLenInt)s)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_mcadd(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->CINC(_combineA(na, a), _qbridge_list(n, q), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_mcsub(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->CDEC(_combineA(na, a), _qbridge_list(n, q), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL
+    void qbridge_mcmul(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc, _In_reads_(nc) uintq* c,
+        _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(
+        bid, bridge->CMUL(_combineA(na, a), _qbridge_list(n, q), _qbridge_list(n, o), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL
+    void qbridge_mcdiv(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc, _In_reads_(nc) uintq* c,
+        _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(
+        bid, bridge->CDIV(_combineA(na, a), _qbridge_list(n, q), _qbridge_list(n, o), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_mcmuln(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q,
+    _In_reads_(n) uintq* o){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid,
+    bridge->CMULModNOut(
+        _combineA(na, a), _combineA(na, m), _qbridge_list(n, q), _qbridge_list(n, o), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_mcdivn(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q,
+    _In_reads_(n) uintq* o){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid,
+    bridge->CIMULModNOut(
+        _combineA(na, a), _combineA(na, m), _qbridge_list(n, q), _qbridge_list(n, o), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_mcpown(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q,
+    _In_reads_(n) uintq* o){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid,
+    bridge->CPOWModNOut(
+        _combineA(na, a), _combineA(na, m), _qbridge_list(n, q), _qbridge_list(n, o), _qbridge_list(nc, c))) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_lda(_In_ uintq bid, _In_ uintq ni, _In_reads_(ni) uintq* qi, _In_ uintq nv,
+    _In_reads_(nv) uintq* qv, unsigned char* t){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->IndexedLDA(_qbridge_list(ni, qi), _qbridge_list(nv, qv), t)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_adc(_In_ uintq bid, _In_ uintq s, _In_ uintq ni, _In_reads_(ni) uintq* qi,
+    _In_ uintq nv, _In_reads_(nv) uintq* qv, unsigned char* t){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->IndexedADC(_qbridge_list(ni, qi), _qbridge_list(nv, qv), (bitLenInt)s, t)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_sbc(_In_ uintq bid, _In_ uintq s, _In_ uintq ni, _In_reads_(ni) uintq* qi,
+    _In_ uintq nv, _In_reads_(nv) uintq* qv, unsigned char* t){ QBRIDGE_LOCK_GUARD_VOID(bid)
+        QBRIDGE_TRY(bid, bridge->IndexedSBC(_qbridge_list(ni, qi), _qbridge_list(nv, qv), (bitLenInt)s, t)) }
+
+MICROSOFT_QUANTUM_DECL void qbridge_hash(_In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q,
+    unsigned char* t){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->Hash(_qbridge_list(n, q), t)) }
+#endif
 
 MICROSOFT_QUANTUM_DECL void qbridge_begin_deferred(_In_ uintq bid)
 {

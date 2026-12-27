@@ -152,7 +152,68 @@ protected:
     void ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
         const std::function<void(size_t, size_t, complex*, size_t)>& gather, const std::vector<complex>& mat,
         const std::function<void(size_t, size_t, const complex*, size_t)>& scatter);
-    void Controlled(bitLenInt c, bitLenInt t, const complex* mtrx, bool anti);
+    /** From the K chi x K chi Grams of X and Y: maps Zc (KC x kk) and Wc (kk x KC) of the truncated X Y; returns kk. */
+    size_t SplitCore(size_t KC, std::vector<complex>& GX, std::vector<complex>& GY, std::vector<complex>& Zc,
+        std::vector<complex>& Wc);
+
+    // --- operators that span patches, as matrix-product operators (see qbridge.cpp) ---
+    /**
+     * (path position, state on the left cut, state on the right cut, dIn, dOut, amplitude) -> is nonzero.
+     * States are -1 past the ends of the path. dOut defaults to dIn, and the amplitude to 1.
+     */
+    typedef std::function<bool(size_t, int, int, size_t, size_t&, complex&)> MpoMap;
+    /** (path position, state on the left cut, state on the right cut, d) -> amplitude, for states 0 and 1 */
+    typedef std::function<complex(size_t, int, int, size_t)> DiagFn;
+    /** Drop the zero padding of the wider side of a cut. */
+    static void MatchBond(Tensor& A, Tensor& B);
+    /** Consecutive patches, left to right, that hold every patch in ps (on a ring, the shortest such arc). */
+    std::vector<bitLenInt> Span(const std::set<bitLenInt>& ps) const;
+    /** Is path a pair of neighbours in a state that allows the one-step eager gate? */
+    bool IsFastPair(const std::vector<bitLenInt>& path) const;
+    /** Apply the sum of maps, with the given states on each cut of the path, then recompress as usual. */
+    void ApplyMpo(const std::vector<bitLenInt>& path, const std::vector<std::vector<int>>& states,
+        const std::vector<MpoMap>& maps);
+    void ApplyDiagonal(const std::vector<bitLenInt>& path, const DiagFn& fn);
+    /** One-step eager gate sum_k fU(k, d of patch u) fV(k, d of patch u + 1), k < 2; false if it does not apply. */
+    bool FastDiagonal(bitLenInt u, const std::function<complex(size_t, size_t)>& fU,
+        const std::function<complex(size_t, size_t)>& fV, int basisSide = 0, size_t basisBit = 0U,
+        const complex* basis = nullptr);
+    /** Gate on target where every controls[i] equals on[i], for qubits in any patches. */
+    void Controlled(
+        const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target, const std::vector<bool>& on);
+    void ControlledSwap(const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b, const std::vector<bool>& on);
+    /** Controlled phases that all share the target qubit */
+    void FanPhase(bitLenInt target, const std::vector<std::pair<bitLenInt, real1_f>>& angles);
+    void AddConst(bitCapInt toAdd, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls);
+
+    // --- in-patch arithmetic ---
+    /** Do all these (distinct) qubits share one patch, p? */
+    bool InOnePatch(const std::vector<const std::vector<bitLenInt>*>& regs, const std::vector<bitLenInt>& others,
+        bitLenInt& p) const;
+    bitLenInt RequireOnePatch(const char* name, const std::vector<const std::vector<bitLenInt>*>& regs,
+        const std::vector<bitLenInt>& others) const;
+    std::vector<bitLenInt> ToLocal(bitLenInt p, const std::vector<bitLenInt>& qubits) const;
+    /** fn(engine, start of each register, other qubits), with each register made contiguous in patch p's engine */
+    void OnRegisters(bitLenInt p, const std::vector<const std::vector<bitLenInt>*>& regs,
+        const std::vector<bitLenInt>& others,
+        const std::function<void(QInterfacePtr, const std::vector<bitLenInt>&, const std::vector<bitLenInt>&)>& fn);
+    /** Is q |0> (up to rounding, which is then removed)? */
+    bool IsZero(bitLenInt q);
+    void ResetBits(const std::vector<bitLenInt>& qubits);
+    /** Collapse a carry qubit that the ALU is about to read out (it keeps its value). */
+    void CollapseCarry(bitLenInt q)
+    {
+        if (!IsZero(q)) {
+            M(q);
+        }
+    }
+    /** Move the orthogonality centre to patch p (open chains), so that p may be changed non-unitarily. */
+    void CenterOn(bitLenInt p);
+#if ENABLE_ALU
+    void OutOfPlace(const char* name, bool mayProject, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out, const std::vector<bitLenInt>& controls,
+        const std::function<void(QInterfacePtr, bitLenInt, bitLenInt, bitLenInt, const std::vector<bitLenInt>&)>& fn);
+#endif
     void PairGate(bitLenInt a, bitLenInt b, std::function<void(QInterfacePtr, bitLenInt, bitLenInt)> fn);
 
     Tensor ReadTensor(bitLenInt p, QInterfacePtr eng = nullptr);
@@ -214,9 +275,17 @@ public:
     void X(bitLenInt q);
     void Y(bitLenInt q);
     void Z(bitLenInt q);
-    /** Single control only across patches; multi-control is supported when all qubits share a patch. */
+    /**
+     * Any number of controls, in any patches. In one patch, these run natively and no bond is affected; across
+     * patches, each cut spanned costs the same as for one CNOT, whatever the number of controls.
+     */
     void MCMtrx(const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target);
     void MACMtrx(const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target);
+    /** Control i must equal bit i of controlPerm. */
+    void UCMtrx(
+        const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target, const bitCapInt& controlPerm);
+    /** 2^controls.size() matrices, by control permutation (across patches: one bridged gate for each) */
+    void UniformlyControlledSingleBit(const std::vector<bitLenInt>& controls, bitLenInt target, const complex* mtrxs);
     void CNOT(bitLenInt c, bitLenInt t);
     void CY(bitLenInt c, bitLenInt t);
     void CZ(bitLenInt c, bitLenInt t);
@@ -228,6 +297,82 @@ public:
     void ISwap(bitLenInt a, bitLenInt b);
     void IISwap(bitLenInt a, bitLenInt b);
     void FSim(real1_f theta, real1_f phi, bitLenInt a, bitLenInt b);
+
+    /** Across patches: at most 3 bridged gates, or 1 if a and b share a patch. */
+    void CSwap(const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b);
+    void AntiCSwap(const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b);
+    /** e^(+/- i radians / 2) for odd/even parity, in any patches (one sweep). */
+    void PhaseParity(real1_f radians, const std::vector<bitLenInt>& qubits);
+    /** As QInterface::QFTR()/IQFTR(). Across patches: at most one bridged gate per qubit. */
+    void QFTR(const std::vector<bitLenInt>& qubits);
+    void IQFTR(const std::vector<bitLenInt>& qubits);
+
+    // --- arithmetic (as the QInterface/QAlu methods of the same names) ---
+    // Registers are lists of qubits, least significant first; see Range(). Within one patch, any list works, the patch
+    // engine's native ALU runs, and no bond is affected.
+    /** { start, start + 1, ..., start + length - 1 } */
+    static std::vector<bitLenInt> Range(bitLenInt start, bitLenInt length)
+    {
+        std::vector<bitLenInt> r(length);
+        for (bitLenInt i = 0U; i < length; ++i) {
+            r[i] = start + i;
+        }
+        return r;
+    }
+    // These four also work across patches, in one sweep, since only a carry bit crosses each cut. The register must
+    // run through its patches in order, up or down (or they throw std::domain_error); controls can be anywhere.
+    void INC(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits);
+    void DEC(const bitCapInt& toSub, const std::vector<bitLenInt>& bits);
+    void CINC(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls);
+    void CDEC(const bitCapInt& toSub, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls);
+#if ENABLE_ALU
+    // The rest throw std::domain_error (before any change to the state), unless all their qubits share a patch.
+    void INCS(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits, bitLenInt overflow);
+    void DECS(const bitCapInt& toSub, const std::vector<bitLenInt>& bits, bitLenInt overflow);
+    void INCC(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits, bitLenInt carry);
+    void DECC(const bitCapInt& toSub, const std::vector<bitLenInt>& bits, bitLenInt carry);
+    void MUL(const bitCapInt& toMul, const std::vector<bitLenInt>& inOut, const std::vector<bitLenInt>& carry)
+    {
+        CMUL(toMul, inOut, carry, std::vector<bitLenInt>());
+    }
+    void DIV(const bitCapInt& toDiv, const std::vector<bitLenInt>& inOut, const std::vector<bitLenInt>& carry)
+    {
+        CDIV(toDiv, inOut, carry, std::vector<bitLenInt>());
+    }
+    void MULModNOut(const bitCapInt& toMul, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out)
+    {
+        CMULModNOut(toMul, modN, in, out, std::vector<bitLenInt>());
+    }
+    void IMULModNOut(const bitCapInt& toMul, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out)
+    {
+        CIMULModNOut(toMul, modN, in, out, std::vector<bitLenInt>());
+    }
+    void POWModNOut(const bitCapInt& base, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out)
+    {
+        CPOWModNOut(base, modN, in, out, std::vector<bitLenInt>());
+    }
+    void CMUL(const bitCapInt& toMul, const std::vector<bitLenInt>& inOut, const std::vector<bitLenInt>& carry,
+        const std::vector<bitLenInt>& controls);
+    void CDIV(const bitCapInt& toDiv, const std::vector<bitLenInt>& inOut, const std::vector<bitLenInt>& carry,
+        const std::vector<bitLenInt>& controls);
+    void CMULModNOut(const bitCapInt& toMul, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out, const std::vector<bitLenInt>& controls);
+    void CIMULModNOut(const bitCapInt& toMul, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out, const std::vector<bitLenInt>& controls);
+    void CPOWModNOut(const bitCapInt& base, const bitCapInt& modN, const std::vector<bitLenInt>& in,
+        const std::vector<bitLenInt>& out, const std::vector<bitLenInt>& controls);
+    /** Tables are laid out as for QAlu: (value length + 7) / 8 little-endian bytes per entry. */
+    void IndexedLDA(
+        const std::vector<bitLenInt>& index, const std::vector<bitLenInt>& value, const unsigned char* values);
+    void IndexedADC(const std::vector<bitLenInt>& index, const std::vector<bitLenInt>& value, bitLenInt carry,
+        const unsigned char* values);
+    void IndexedSBC(const std::vector<bitLenInt>& index, const std::vector<bitLenInt>& value, bitLenInt carry,
+        const unsigned char* values);
+    void Hash(const std::vector<bitLenInt>& bits, const unsigned char* values);
+#endif
 
     // --- truncation control ---
     /** Inside a deferred block, bonds are only recompressed exactly; one truncating sweep at the end. */

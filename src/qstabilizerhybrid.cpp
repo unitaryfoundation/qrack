@@ -1871,9 +1871,8 @@ void QStabilizerHybrid::MultiShotMeasureMask(
     }
 
     if (!IsProbBuffered()) {
-        return par_for(0U, shots, [&](const bitCapIntOcl& shot, const unsigned& cpu) {
-            shotsArray[shot] = (uint64_t)SampleClone(qPowers);
-        });
+        return par_for(0U, shots,
+            [&](const bitCapIntOcl& shot, const unsigned& cpu) { shotsArray[shot] = (uint64_t)SampleClone(qPowers); });
     }
 
 #if ENABLE_ENV_VARS

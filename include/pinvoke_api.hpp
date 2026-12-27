@@ -365,6 +365,50 @@ MICROSOFT_QUANTUM_DECL void qbridge_iswap(_In_ uintq bid, _In_ uintq q1, _In_ ui
 MICROSOFT_QUANTUM_DECL void qbridge_adjiswap(_In_ uintq bid, _In_ uintq q1, _In_ uintq q2);
 MICROSOFT_QUANTUM_DECL void qbridge_fsim(
     _In_ uintq bid, _In_ double theta, _In_ double phi, _In_ uintq q1, _In_ uintq q2);
+MICROSOFT_QUANTUM_DECL void qbridge_ucmtrx(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_reads_(8) double* m, _In_ uintq q, _In_ uintq p);
+MICROSOFT_QUANTUM_DECL void qbridge_multiplex1_mtrx(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q, _In_ double* m);
+MICROSOFT_QUANTUM_DECL void qbridge_cswap(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q1, _In_ uintq q2);
+MICROSOFT_QUANTUM_DECL void qbridge_acswap(
+    _In_ uintq bid, _In_ uintq nc, _In_reads_(nc) uintq* c, _In_ uintq q1, _In_ uintq q2);
+MICROSOFT_QUANTUM_DECL void qbridge_phase_parity(
+    _In_ uintq bid, _In_ double lambda, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_qft(_In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_iqft(_In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q);
+#if ENABLE_ALU
+// ALU (nc = 0 for no controls). mcadd/mcsub also work across patches; the others need all qubits in one patch.
+MICROSOFT_QUANTUM_DECL void qbridge_add(
+    _In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_sub(
+    _In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_adds(
+    _In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq s, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_subs(
+    _In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq s, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_mcadd(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_mcsub(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q);
+MICROSOFT_QUANTUM_DECL void qbridge_mcmul(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o);
+MICROSOFT_QUANTUM_DECL void qbridge_mcdiv(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o);
+MICROSOFT_QUANTUM_DECL void qbridge_mcmuln(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o);
+MICROSOFT_QUANTUM_DECL void qbridge_mcdivn(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o);
+MICROSOFT_QUANTUM_DECL void qbridge_mcpown(_In_ uintq bid, _In_ uintq na, _In_reads_(na) uintq* a, _In_ uintq nc,
+    _In_reads_(nc) uintq* c, _In_reads_(na) uintq* m, _In_ uintq n, _In_reads_(n) uintq* q, _In_reads_(n) uintq* o);
+MICROSOFT_QUANTUM_DECL void qbridge_lda(
+    _In_ uintq bid, _In_ uintq ni, _In_reads_(ni) uintq* qi, _In_ uintq nv, _In_reads_(nv) uintq* qv, unsigned char* t);
+MICROSOFT_QUANTUM_DECL void qbridge_adc(_In_ uintq bid, _In_ uintq s, _In_ uintq ni, _In_reads_(ni) uintq* qi,
+    _In_ uintq nv, _In_reads_(nv) uintq* qv, unsigned char* t);
+MICROSOFT_QUANTUM_DECL void qbridge_sbc(_In_ uintq bid, _In_ uintq s, _In_ uintq ni, _In_reads_(ni) uintq* qi,
+    _In_ uintq nv, _In_reads_(nv) uintq* qv, unsigned char* t);
+MICROSOFT_QUANTUM_DECL void qbridge_hash(_In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q, unsigned char* t);
+#endif
 MICROSOFT_QUANTUM_DECL void qbridge_begin_deferred(_In_ uintq bid);
 MICROSOFT_QUANTUM_DECL void qbridge_end_deferred(_In_ uintq bid);
 MICROSOFT_QUANTUM_DECL void qbridge_flush(_In_ uintq bid);

@@ -173,6 +173,12 @@ static void QBridgeMatMul(
 #endif
 }
 
+// Bit i of a (possibly wide) classical integer
+static inline bool QBridgeBit(const bitCapInt& v, size_t i)
+{
+    return (i < bitsInCap) && (bool)bi_and_1(v >> (bitLenInt)i);
+}
+
 QBridge::QBridge(std::vector<QInterfaceEngine> eng, bitLenInt qBitCount, bitLenInt mb, bitLenInt patches, bool wrap,
     bool born, bitLenInt lazy, bitLenInt maxPatchQb, qrack_rand_gen_ptr rgp, uint64_t seed)
     : qubitCount(qBitCount)
@@ -297,10 +303,16 @@ std::vector<bitLenInt> QBridge::Path(bitLenInt pa, bitLenInt pb) const
 
 QInterfacePtr QBridge::Eng(bitLenInt p)
 {
-    // An in-patch operation needs the patch's engine: write any host tensors back first (exactly, if a
-    // deferred block or lazy buffer is still open; this is the only case an engine can exceed maxBonds).
+    // An in-patch operation needs the patch's engine. A unitary on data qubits leaves both of the patch's bonds alone
+    // (it cancels out of the bond Gram matrices). So, inside a deferred block, where bonds are already recompressed
+    // exactly after each bridged gate, only this patch is written back, without a sweep. A lazy buffer is not
+    // recompressed yet: do that first (exactly). (These are the only cases an engine can exceed maxBonds.)
     if (hostT.count(p)) {
-        Compress((deferring > 0) || (lazyBonds > 0U), true);
+        if ((deferring > 0) && !lazyBonds) {
+            StoreTensor(p, TakeTensor(p));
+        } else {
+            Compress((deferring > 0) || (lazyBonds > 0U), true);
+        }
     }
     return sims[p];
 }
@@ -892,6 +904,115 @@ void QBridge::ChunkedProject(size_t n, size_t wIn, size_t wOut, bool tall,
 
 // --- eager bridged gate between chain neighbours, in one step ------------------------------------
 
+size_t QBridge::SplitCore(
+    size_t KC, std::vector<complex>& GX, std::vector<complex>& GY, std::vector<complex>& Zc, std::vector<complex>& Wc)
+{
+    // X = Q_X R_X with R_X = sX VX^H (mX x KC); Y = P_Y Q_Y with P_Y = VY sY (KC x mY).
+    std::vector<real1> lamX, lamY;
+    std::vector<complex> VX, VY;
+    EighDesc(GX, KC, lamX, VX);
+    EighDesc(GY, KC, lamY, VY);
+    // A Gram accumulated in single precision on the device resolves eigenvalues only to about
+    // 1e-7 of the largest; drop modes below 1e-6 there (singular values below 1e-3 relative) rather
+    // than amplify rounding noise through 1 / sqrt(lambda).
+    const real1 lamTol = gramLowPrecision ? (real1)std::max(1e-6, (double)QBRIDGE_EIG_TOL) : QBRIDGE_EIG_TOL;
+    auto rankOf = [lamTol](const std::vector<real1>& lam) {
+        size_t m = 1U;
+        while ((m < lam.size()) && (lam[m] > (lamTol * lam[0U]))) {
+            ++m;
+        }
+        return m;
+    };
+    const size_t mX = rankOf(lamX), mY = rankOf(lamY);
+    std::vector<real1> sX(mX), sY(mY);
+    for (size_t i = 0U; i < mX; ++i) {
+        sX[i] = (lamX[i] > ZERO_R1) ? sqrt(lamX[i]) : ONE_R1;
+    }
+    for (size_t i = 0U; i < mY; ++i) {
+        sY[i] = (lamY[i] > ZERO_R1) ? sqrt(lamY[i]) : ONE_R1;
+    }
+    // Core C = R_X P_Y (mX x mY): C[i][j] = sX[i] sY[j] sum_t conj(VX[t][i]) VY[t][j], summed over the
+    // shared (k, b) index t.
+    // C = sX (VX[:, :mX])^H VY[:, :mY] sY
+    std::vector<complex> C(mX * mY);
+    QBridgeMatMul(VX.data(), true, mX, KC, KC, VY.data(), mY, KC, C.data());
+    for (size_t i = 0U; i < mX; ++i) {
+        for (size_t j = 0U; j < mY; ++j) {
+            C[i * mY + j] *= sX[i] * sY[j];
+        }
+    }
+    // SVD of the core through C C^H.
+    std::vector<complex> Ct(mY * mX), CC(mX * mX), UC;
+    for (size_t i = 0U; i < mX; ++i) {
+        for (size_t j = 0U; j < mY; ++j) {
+            Ct[j * mX + i] = std::conj(C[i * mY + j]);
+        }
+    }
+    QBridgeMatMul(C.data(), false, mX, mY, mY, Ct.data(), mX, mX, CC.data());
+    for (size_t i = 0U; i < mX; ++i) {
+        CC[i * mX + i] = complex(CC[i * mX + i].real(), ZERO_R1);
+        for (size_t j = 0U; j < i; ++j) {
+            CC[i * mX + j] = std::conj(CC[j * mX + i]);
+        }
+    }
+    std::vector<real1> lamC;
+    EighDesc(CC, mX, lamC, UC);
+    std::vector<real1> sv(mX);
+    size_t live = 0U;
+    // After a single-precision device Gram, Schmidt values below sqrt(lamTol) of the largest are at the
+    // rounding floor: zero them, so Select() neither keeps nor counts them (same floor as rankOf).
+    const real1 svFloor = gramLowPrecision ? sqrt(lamTol) : QBRIDGE_TOL;
+    for (size_t k = 0U; k < mX; ++k) {
+        sv[k] = (lamC[k] > ZERO_R1) ? sqrt(lamC[k]) : ZERO_R1;
+        if (gramLowPrecision && (sv[k] < (svFloor * sv[0U]))) {
+            sv[k] = ZERO_R1;
+        }
+        if (sv[k] > (QBRIDGE_TOL * sv[0U])) {
+            ++live;
+        }
+    }
+    peakBonds = std::max(peakBonds, bondBits(std::max<size_t>(live, 1U)));
+    const std::vector<size_t> idx = Select(sv, false);
+    const size_t kk = idx.size();
+
+    // New left tensor: X Zc, Zc = VX sX^-1 UC[:, idx] S (KC x kk).
+    // Ucs = UC[:, idx] (mX x kk); Zc = (VX[:, :mX] / sX) Ucs S
+    std::vector<complex> Ucs(mX * kk), VXs(KC * mX);
+    Zc.assign(KC * kk, ZERO_CMPLX);
+    for (size_t i = 0U; i < mX; ++i) {
+        for (size_t c = 0U; c < kk; ++c) {
+            Ucs[i * kk + c] = UC[i * mX + idx[c]];
+        }
+    }
+    for (size_t t = 0U; t < KC; ++t) {
+        for (size_t i = 0U; i < mX; ++i) {
+            VXs[t * mX + i] = VX[t * KC + i] / sX[i];
+        }
+    }
+    QBridgeMatMul(VXs.data(), false, KC, mX, mX, Ucs.data(), kk, kk, Zc.data());
+    for (size_t t = 0U; t < KC; ++t) {
+        for (size_t c = 0U; c < kk; ++c) {
+            Zc[t * kk + c] *= sv[idx[c]];
+        }
+    }
+    // New right tensor: Wc Y, Wc = Vh sY^-1 VY^H (kk x KC), Vh = S^-1 UC[:, idx]^H C.
+    std::vector<complex> Vh(kk * mY), VYt(mY * KC);
+    Wc.assign(kk * KC, ZERO_CMPLX);
+    QBridgeMatMul(Ucs.data(), true, kk, mX, kk, C.data(), mY, mY, Vh.data());
+    for (size_t c = 0U; c < kk; ++c) {
+        for (size_t j = 0U; j < mY; ++j) {
+            Vh[c * mY + j] /= sv[idx[c]] * sY[j];
+        }
+    }
+    for (size_t j = 0U; j < mY; ++j) {
+        for (size_t t = 0U; t < KC; ++t) {
+            VYt[j * KC + t] = std::conj(VY[t * KC + j]);
+        }
+    }
+    QBridgeMatMul(Vh.data(), false, kk, mY, mY, VYt.data(), KC, KC, Wc.data());
+    return kk;
+}
+
 void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv, const OpList& opV)
 {
     // With patch u (left) holding T_u[l, d, b] and patch v = u + 1 holding T_v[b, d, r], the gate gives
@@ -1001,98 +1122,15 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     N.clear();
     M.clear();
 
-    // X = Q_X R_X with R_X = sX VX^H (mX x KCu); Y = P_Y Q_Y with P_Y = VY sY (KCv x mY).
-    std::vector<real1> lamX, lamY;
-    std::vector<complex> VX, VY;
-    EighDesc(GX, KCu, lamX, VX);
-    EighDesc(GY, KCv, lamY, VY);
-    // A Gram accumulated in single precision on the device resolves eigenvalues only to about
-    // 1e-7 of the largest; drop modes below 1e-6 there (singular values below 1e-3 relative) rather
-    // than amplify rounding noise through 1 / sqrt(lambda).
-    const real1 lamTol = gramLowPrecision ? (real1)std::max(1e-6, (double)QBRIDGE_EIG_TOL) : QBRIDGE_EIG_TOL;
-    auto rankOf = [lamTol](const std::vector<real1>& lam) {
-        size_t m = 1U;
-        while ((m < lam.size()) && (lam[m] > (lamTol * lam[0U]))) {
-            ++m;
-        }
-        return m;
-    };
-    const size_t mX = rankOf(lamX), mY = rankOf(lamY);
-    std::vector<real1> sX(mX), sY(mY);
-    for (size_t i = 0U; i < mX; ++i) {
-        sX[i] = (lamX[i] > ZERO_R1) ? sqrt(lamX[i]) : ONE_R1;
-    }
-    for (size_t i = 0U; i < mY; ++i) {
-        sY[i] = (lamY[i] > ZERO_R1) ? sqrt(lamY[i]) : ONE_R1;
-    }
-    // Core C = R_X P_Y (mX x mY): C[i][j] = sX[i] sY[j] sum_t conj(VX[t][i]) VY[t][j], summed over the
-    // shared (k, b) index t (the operator-Schmidt index k pairs A_k with B_k, so KU == KV).
     if (KU != KV) {
+        // (The operator-Schmidt index k pairs A_k with B_k.)
         throw std::runtime_error("QBridge internal error: operator-Schmidt rank mismatch!");
     }
-    const size_t KC = KCu;
-    // C = sX (VX[:, :mX])^H VY[:, :mY] sY
-    std::vector<complex> C(mX * mY);
-    QBridgeMatMul(VX.data(), true, mX, KC, KC, VY.data(), mY, KC, C.data());
-    for (size_t i = 0U; i < mX; ++i) {
-        for (size_t j = 0U; j < mY; ++j) {
-            C[i * mY + j] *= sX[i] * sY[j];
-        }
-    }
-    // SVD of the core through C C^H.
-    std::vector<complex> Ct(mY * mX), CC(mX * mX), UC;
-    for (size_t i = 0U; i < mX; ++i) {
-        for (size_t j = 0U; j < mY; ++j) {
-            Ct[j * mX + i] = std::conj(C[i * mY + j]);
-        }
-    }
-    QBridgeMatMul(C.data(), false, mX, mY, mY, Ct.data(), mX, mX, CC.data());
-    for (size_t i = 0U; i < mX; ++i) {
-        CC[i * mX + i] = complex(CC[i * mX + i].real(), ZERO_R1);
-        for (size_t j = 0U; j < i; ++j) {
-            CC[i * mX + j] = std::conj(CC[j * mX + i]);
-        }
-    }
-    std::vector<real1> lamC;
-    EighDesc(CC, mX, lamC, UC);
-    std::vector<real1> sv(mX);
-    size_t live = 0U;
-    // After a single-precision device Gram, Schmidt values below sqrt(lamTol) of the largest are at the
-    // rounding floor: zero them, so Select() neither keeps nor counts them (same floor as rankOf).
-    const real1 svFloor = gramLowPrecision ? sqrt(lamTol) : QBRIDGE_TOL;
-    for (size_t k = 0U; k < mX; ++k) {
-        sv[k] = (lamC[k] > ZERO_R1) ? sqrt(lamC[k]) : ZERO_R1;
-        if (gramLowPrecision && (sv[k] < (svFloor * sv[0U]))) {
-            sv[k] = ZERO_R1;
-        }
-        if (sv[k] > (QBRIDGE_TOL * sv[0U])) {
-            ++live;
-        }
-    }
-    peakBonds = std::max(peakBonds, bondBits(std::max<size_t>(live, 1U)));
-    const std::vector<size_t> idx = Select(sv, false);
-    const size_t kk = idx.size();
+    std::vector<complex> Zc, Wc;
+    const size_t KC = KCu, kk = SplitCore(KC, GX, GY, Zc, Wc);
 
-    // New left tensor: X Zc, Zc = VX sX^-1 UC[:, idx] S (KC x kk); folded with A_k into Zb (2chi x 2kk):
-    // Zb[(x', b), (x, c)] = sum_k A_k[x][x'] Zc[(k, b)][c].
-    // Ucs = UC[:, idx] (mX x kk); Zc = (VX[:, :mX] / sX) Ucs S
-    std::vector<complex> Ucs(mX * kk), VXs(KC * mX), Zc(KC * kk);
-    for (size_t i = 0U; i < mX; ++i) {
-        for (size_t c = 0U; c < kk; ++c) {
-            Ucs[i * kk + c] = UC[i * mX + idx[c]];
-        }
-    }
-    for (size_t t = 0U; t < KC; ++t) {
-        for (size_t i = 0U; i < mX; ++i) {
-            VXs[t * mX + i] = VX[t * KC + i] / sX[i];
-        }
-    }
-    QBridgeMatMul(VXs.data(), false, KC, mX, mX, Ucs.data(), kk, kk, Zc.data());
-    for (size_t t = 0U; t < KC; ++t) {
-        for (size_t c = 0U; c < kk; ++c) {
-            Zc[t * kk + c] *= sv[idx[c]];
-        }
-    }
+    // Fold A_k into Zb (2chi x 2kk): Zb[(x', b), (x, c)] = sum_k A_k[x][x'] Zc[(k, b)][c], and B_k into
+    // Wb (2kk x 2chi): Wb[(y, c), (y', b)] = sum_k B_k[y][y'] Wc[c][(k, b)].
     const size_t w2 = kk << 1U;
     std::vector<complex> Zb(w * w2, ZERO_CMPLX);
     for (size_t k = 0U; k < KU; ++k) {
@@ -1110,21 +1148,6 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
             }
         }
     }
-    // New right tensor: Wc Y, Wc = Vh sY^-1 VY^H (kk x KC), Vh = S^-1 UC[:, idx]^H C; folded with B_k into
-    // Wb (2kk x 2chi): Wb[(y, c), (y', b)] = sum_k B_k[y][y'] Wc[c][(k, b)].
-    std::vector<complex> Vh(kk * mY), VYt(mY * KC), Wc(kk * KC);
-    QBridgeMatMul(Ucs.data(), true, kk, mX, kk, C.data(), mY, mY, Vh.data());
-    for (size_t c = 0U; c < kk; ++c) {
-        for (size_t j = 0U; j < mY; ++j) {
-            Vh[c * mY + j] /= sv[idx[c]] * sY[j];
-        }
-    }
-    for (size_t j = 0U; j < mY; ++j) {
-        for (size_t t = 0U; t < KC; ++t) {
-            VYt[j * KC + t] = std::conj(VY[t * KC + j]);
-        }
-    }
-    QBridgeMatMul(Vh.data(), false, kk, mY, mY, VYt.data(), KC, KC, Wc.data());
     std::vector<complex> Wb(w2 * w, ZERO_CMPLX);
     for (size_t k = 0U; k < KV; ++k) {
         for (int y = 0; y < 2; ++y) {
@@ -1176,39 +1199,6 @@ void QBridge::FastTwoQubit(bitLenInt u, size_t bu, const OpList& opU, size_t bv,
     StoreTensor(v, NV);
     center = u;
     ++flushes;
-}
-
-void QBridge::Controlled(bitLenInt c, bitLenInt t, const complex* mtrx, bool anti)
-{
-    bitLenInt pc, ic, pt, it;
-    Locate(c, pc, ic);
-    Locate(t, pt, it);
-    if (pc == pt) {
-        if (anti) {
-            Eng(pc)->MACMtrx({ ic }, mtrx, it);
-        } else {
-            Eng(pc)->MCMtrx({ ic }, mtrx, it);
-        }
-        return;
-    }
-    // G = |on><on| (x) U + |off><off| (x) I, qubit a = control, b = target.
-    const int on = anti ? 0 : 1;
-    complex G[16U];
-    for (int y = 0; y < 4; ++y) {
-        for (int x = 0; x < 4; ++x) {
-            const int ya = y & 1, yb = y >> 1, xa = x & 1, xb = x >> 1;
-            complex v = ZERO_CMPLX;
-            if (ya == xa) {
-                if (xa == on) {
-                    v = complex(mtrx[yb * 2 + xb]);
-                } else if (yb == xb) {
-                    v = ONE_CMPLX; // identity on the target when the control is "off"
-                }
-            }
-            G[y * 4 + x] = v;
-        }
-    }
-    HostTwoQubit(c, t, G);
 }
 
 void QBridge::PairGate(bitLenInt a, bitLenInt b, std::function<void(QInterfacePtr, bitLenInt, bitLenInt)> fn)
@@ -1278,54 +1268,34 @@ void QBridge::Z(bitLenInt q)
 
 void QBridge::MCMtrx(const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target)
 {
-    if (controls.size() == 1U) {
-        Controlled(controls[0U], target, mtrx, false);
-        return;
-    }
-    bitLenInt pt, it;
-    Locate(target, pt, it);
-    std::vector<bitLenInt> lc;
-    for (const bitLenInt& c : controls) {
-        bitLenInt pc, ic;
-        Locate(c, pc, ic);
-        if (pc != pt) {
-            throw std::domain_error("QBridge::MCMtrx: multi-control gates must lie within one patch!");
-        }
-        lc.push_back(ic);
-    }
-    Eng(pt)->MCMtrx(lc, mtrx, it);
+    Controlled(controls, mtrx, target, std::vector<bool>(controls.size(), true));
 }
 
 void QBridge::MACMtrx(const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target)
 {
-    if (controls.size() == 1U) {
-        Controlled(controls[0U], target, mtrx, true);
-        return;
+    Controlled(controls, mtrx, target, std::vector<bool>(controls.size(), false));
+}
+
+void QBridge::UCMtrx(
+    const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target, const bitCapInt& controlPerm)
+{
+    std::vector<bool> on(controls.size());
+    for (size_t i = 0U; i < controls.size(); ++i) {
+        on[i] = QBridgeBit(controlPerm, i);
     }
-    bitLenInt pt, it;
-    Locate(target, pt, it);
-    std::vector<bitLenInt> lc;
-    for (const bitLenInt& c : controls) {
-        bitLenInt pc, ic;
-        Locate(c, pc, ic);
-        if (pc != pt) {
-            throw std::domain_error("QBridge::MACMtrx: multi-control gates must lie within one patch!");
-        }
-        lc.push_back(ic);
-    }
-    Eng(pt)->MACMtrx(lc, mtrx, it);
+    Controlled(controls, mtrx, target, on);
 }
 
 static const complex QB_X[4U]{ ZERO_CMPLX, ONE_CMPLX, ONE_CMPLX, ZERO_CMPLX };
 static const complex QB_Y[4U]{ ZERO_CMPLX, -I_CMPLX, I_CMPLX, ZERO_CMPLX };
 static const complex QB_Z[4U]{ ONE_CMPLX, ZERO_CMPLX, ZERO_CMPLX, -ONE_CMPLX };
 
-void QBridge::CNOT(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_X, false); }
-void QBridge::CY(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_Y, false); }
-void QBridge::CZ(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_Z, false); }
-void QBridge::AntiCNOT(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_X, true); }
-void QBridge::AntiCY(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_Y, true); }
-void QBridge::AntiCZ(bitLenInt c, bitLenInt t) { Controlled(c, t, QB_Z, true); }
+void QBridge::CNOT(bitLenInt c, bitLenInt t) { MCMtrx({ c }, QB_X, t); }
+void QBridge::CY(bitLenInt c, bitLenInt t) { MCMtrx({ c }, QB_Y, t); }
+void QBridge::CZ(bitLenInt c, bitLenInt t) { MCMtrx({ c }, QB_Z, t); }
+void QBridge::AntiCNOT(bitLenInt c, bitLenInt t) { MACMtrx({ c }, QB_X, t); }
+void QBridge::AntiCY(bitLenInt c, bitLenInt t) { MACMtrx({ c }, QB_Y, t); }
+void QBridge::AntiCZ(bitLenInt c, bitLenInt t) { MACMtrx({ c }, QB_Z, t); }
 
 void QBridge::Swap(bitLenInt a, bitLenInt b)
 {
@@ -1343,6 +1313,1140 @@ void QBridge::FSim(real1_f theta, real1_f phi, bitLenInt a, bitLenInt b)
 {
     PairGate(a, b, [theta, phi](QInterfacePtr s, bitLenInt x, bitLenInt y) { s->FSim(theta, phi, x, y); });
 }
+
+// --- matrix-product operators across patches -------------------------------------
+//
+// An operator that spans patches is applied as a matrix-product operator (MPO): each cut of the path gets a small
+// classical "state," and each patch gets a map (dIn, state on its left cut, state on its right cut) ->
+// amplitude * |dOut>. The bond of a cut grows by its number of states, before the usual recompression:
+//   - multiply-controlled gates, any number of controls over any patches: whether every control on the far side is
+//     on, so 2 states per cut, like a single CNOT;
+//   - addition of a classical constant: the carry bit is all that crosses a cut, so 2 states (up to 4, if controlled);
+//   - parity phase: the parity so far, so 2 states;
+//   - controlled phases that share one qubit (one step of a QFT): that qubit's value, so 2 states.
+
+// A mismatch between the two sides of a cut is only zero padding (engines round bonds up to powers of two).
+void QBridge::MatchBond(Tensor& A, Tensor& B)
+{
+    if (A.r > B.l) {
+        Tensor n(A.l, A.d, B.l);
+        for (size_t x = 0U; x < (A.l * A.d); ++x) {
+            std::copy(A.a.begin() + x * A.r, A.a.begin() + x * A.r + n.r, n.a.begin() + x * n.r);
+        }
+        A = std::move(n);
+    } else if (B.l > A.r) {
+        B.l = A.r;
+        B.a.resize(B.l * B.d * B.r);
+    }
+}
+
+std::vector<bitLenInt> QBridge::Span(const std::set<bitLenInt>& ps) const
+{
+    bitLenInt lo = *ps.begin(), hi = *ps.rbegin();
+    if (isRing && (ps.size() > 1U)) {
+        // Shortest arc that holds every patch: start just after the widest gap.
+        bitLenInt gap = (lo + patchCount) - hi, prev = lo;
+        for (const bitLenInt& p : ps) {
+            if ((p - prev) > gap) {
+                gap = p - prev;
+                lo = p;
+                hi = prev;
+            }
+            prev = p;
+        }
+    }
+    std::vector<bitLenInt> path{ lo };
+    while (path.back() != hi) {
+        path.push_back((bitLenInt)((path.back() + 1U) % patchCount));
+    }
+    return path;
+}
+
+bool QBridge::IsFastPair(const std::vector<bitLenInt>& path) const
+{
+    return (path.size() == 2U) && useFastGate && !isRing && !deferring && !lazyBonds && hostT.empty() &&
+        touched.empty();
+}
+
+void QBridge::ApplyMpo(
+    const std::vector<bitLenInt>& path, const std::vector<std::vector<int>>& states, const std::vector<MpoMap>& maps)
+{
+    const size_t P = path.size();
+    std::vector<Tensor> T;
+    for (const bitLenInt& p : path) {
+        T.push_back(TakeTensor(p)); // read before any bond count changes
+    }
+    for (size_t i = 0U; (i + 1U) < P; ++i) {
+        MatchBond(T[i], T[i + 1U]);
+        const bitLenInt c = RightCut(path[i]);
+        bond[c] = bondBits(T[i].r * states[i].size());
+        peakBonds = std::max(peakBonds, bond[c]);
+        if (isRing && (c == (patchCount - 1U))) {
+            wrapTouched = true;
+        }
+    }
+    const std::vector<int> edge(1U, -1);
+    for (size_t i = 0U; i < P; ++i) {
+        const Tensor& t = T[i];
+        const std::vector<int>& sl = i ? states[i - 1U] : edge;
+        const std::vector<int>& sr = ((i + 1U) < P) ? states[i] : edge;
+        const size_t KL = sl.size(), KR = sr.size(), L = t.l, D = t.d, R = t.r, nr = R * KR;
+        Tensor n(L * KL, D, nr);
+        // For given states, a map is one-to-one in d, so threads never write the same row.
+        ParRange(D, 1024U, [&](size_t b, size_t e, unsigned th) {
+            for (const MpoMap& map : maps) {
+                for (size_t kl = 0U; kl < KL; ++kl) {
+                    for (size_t kr = 0U; kr < KR; ++kr) {
+                        for (size_t d = b; d < e; ++d) {
+                            size_t o = d;
+                            complex amp = ONE_CMPLX;
+                            if (!map(i, sl[kl], sr[kr], d, o, amp)) {
+                                continue;
+                            }
+                            for (size_t l = 0U; l < L; ++l) {
+                                const complex* src = &t.a[(l * D + d) * R];
+                                complex* dst = &n.a[((l * KL + kl) * D + o) * nr + kr];
+                                for (size_t r = 0U; r < R; ++r) {
+                                    dst[r * KR] += amp * src[r];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        T[i] = Tensor(); // free as we go
+        hostT[path[i]] = std::move(n);
+    }
+    touched.insert(path.begin(), path.end());
+    MaybeCompress();
+}
+
+void QBridge::ApplyDiagonal(const std::vector<bitLenInt>& path, const DiagFn& fn)
+{
+    if (IsFastPair(path) &&
+        FastDiagonal(
+            path[0U], [&fn](size_t k, size_t d) { return fn(0U, -1, (int)k, d); },
+            [&fn](size_t k, size_t d) { return fn(1U, (int)k, -1, d); })) {
+        return;
+    }
+    ApplyMpo(path, std::vector<std::vector<int>>(path.size() - 1U, std::vector<int>{ 0, 1 }),
+        { [&fn](size_t i, int sl, int sr, size_t d, size_t& o, complex& amp) {
+            amp = fn(i, sl, sr, d);
+            return amp != ZERO_CMPLX;
+        } });
+}
+
+// t <- m on data bit `bit`
+static void QBridgeHostMtrx(QBridge::Tensor& t, size_t bit, const complex* m)
+{
+    for (size_t l = 0U; l < t.l; ++l) {
+        for (size_t d = 0U; d < t.d; ++d) {
+            if (d & bit) {
+                continue;
+            }
+            complex* s0 = &t.a[(l * t.d + d) * t.r];
+            complex* s1 = &t.a[(l * t.d + (d | bit)) * t.r];
+            for (size_t r = 0U; r < t.r; ++r) {
+                const complex a = s0[r], b = s1[r];
+                s0[r] = m[0U] * a + m[1U] * b;
+                s1[r] = m[2U] * a + m[3U] * b;
+            }
+        }
+    }
+}
+
+bool QBridge::FastDiagonal(bitLenInt u, const std::function<complex(size_t, size_t)>& fU,
+    const std::function<complex(size_t, size_t)>& fV, int basisSide, size_t basisBit, const complex* basis)
+{
+    // As FastTwoQubit(), for a diagonal rank-2 operator sum_k fU(k, .) (x) fV(k, .), over any number of qubits
+    // of patches u and u + 1. Data values with equal (f(0, d), f(1, d)) form a class, and one chi x chi Gram per
+    // class (instead of one of 2chi x 2chi per patch) gives every block of X^H X and Y Y^H: half the
+    // arithmetic of FastTwoQubit(), in both the Gram and the projection. A gate that is diagonal only after a change
+    // of basis on one qubit passes that basis (columns = eigenvectors), applied on the host around the rest.
+    const size_t K = 2U, maxClasses = 8U;
+    struct Class {
+        std::array<complex, 2U> f;
+        std::vector<size_t> rows;
+    };
+    auto classify = [&](const std::function<complex(size_t, size_t)>& f, size_t D, std::vector<Class>& cls) {
+        for (size_t d = 0U; d < D; ++d) {
+            const std::array<complex, 2U> v{ { f(0U, d), f(1U, d) } };
+            size_t c = 0U;
+            while ((c < cls.size()) && !((cls[c].f[0U] == v[0U]) && (cls[c].f[1U] == v[1U]))) {
+                ++c;
+            }
+            if (c == cls.size()) {
+                if (c == maxClasses) {
+                    return false;
+                }
+                cls.push_back(Class{ v, std::vector<size_t>() });
+            }
+            cls[c].rows.push_back(d);
+        }
+        return true;
+    };
+    const bitLenInt v = u + 1U;
+    std::vector<Class> cU, cV;
+    if (!classify(fU, (size_t)1U << patchSize[u], cU) || !classify(fV, (size_t)1U << patchSize[v], cV)) {
+        return false;
+    }
+
+    if (center != u) {
+        Sweep(u, u, true, true); // exact; moves the centre to u
+    }
+    Tensor TU = TakeTensor(u), TV = TakeTensor(v);
+    const size_t L = TU.l, Du = TU.d, chi = TU.r, Dv = TV.d, R = TV.r;
+    if (TV.l != chi) {
+        throw std::runtime_error("QBridge internal error: bond mismatch in FastDiagonal!");
+    }
+    if (basis) {
+        const complex adj[4U]{ std::conj(basis[0U]), std::conj(basis[2U]), std::conj(basis[1U]), std::conj(basis[3U]) };
+        QBridgeHostMtrx(basisSide ? TV : TU, basisBit, adj);
+    }
+
+    // Left patch: tall, one item per (l, d in class). Right patch: wide, one item per (d in class, r).
+    auto gatherU = [&](const std::vector<size_t>& rows) {
+        return [&](size_t b, size_t e, complex* buf, size_t ld) {
+            for (size_t x = b; x < e; ++x) {
+                const complex* src = &TU.a[((x / rows.size()) * Du + rows[x % rows.size()]) * chi];
+                std::copy(src, src + chi, buf + (x - b) * ld);
+            }
+        };
+    };
+    auto gatherV = [&](const std::vector<size_t>& rows) {
+        return [&](size_t b, size_t e, complex* buf, size_t ld) {
+            for (size_t j = 0U; j < chi; ++j) {
+                for (size_t x = b; x < e;) {
+                    const size_t r = x % R, m = std::min(R - r, e - x);
+                    const complex* src = &TV.a[(j * Dv + rows[x / R]) * R + r];
+                    std::copy(src, src + m, buf + j * ld + (x - b));
+                    x += m;
+                }
+            }
+        };
+    };
+
+    const size_t KC = K * chi;
+    std::vector<complex> GX(KC * KC, ZERO_CMPLX), GY(KC * KC, ZERO_CMPLX), N;
+    bool lowPrecision = false;
+    for (int side = 0; side < 2; ++side) {
+        std::vector<complex>& G = side ? GY : GX;
+        for (const Class& c : (side ? cV : cU)) {
+            gramLowPrecision = false;
+            if (side) {
+                ChunkedGram(c.rows.size() * R, chi, false, gatherV(c.rows), N);
+            } else {
+                ChunkedGram(L * c.rows.size(), chi, true, gatherU(c.rows), N);
+            }
+            lowPrecision |= gramLowPrecision;
+            for (size_t k = 0U; k < K; ++k) {
+                for (size_t k2 = 0U; k2 < K; ++k2) {
+                    const complex w = side ? (c.f[k] * std::conj(c.f[k2])) : (std::conj(c.f[k]) * c.f[k2]);
+                    if (w == ZERO_CMPLX) {
+                        continue;
+                    }
+                    for (size_t b = 0U; b < chi; ++b) {
+                        for (size_t b2 = 0U; b2 < chi; ++b2) {
+                            G[(k * chi + b) * KC + k2 * chi + b2] += w * N[b * chi + b2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gramLowPrecision = lowPrecision;
+
+    std::vector<complex> Zc, Wc;
+    const size_t kk = SplitCore(KC, GX, GY, Zc, Wc);
+
+    // Stream each class once through its own chi x kk (kk x chi) map.
+    Tensor NU(L, Du, kk), NV(kk, Dv, R);
+    for (const Class& c : cU) {
+        std::vector<complex> m(chi * kk, ZERO_CMPLX);
+        for (size_t k = 0U; k < K; ++k) {
+            for (size_t x = 0U; x < m.size(); ++x) {
+                m[x] += c.f[k] * Zc[k * chi * kk + x];
+            }
+        }
+        const std::vector<size_t>& rows = c.rows;
+        ChunkedProject(
+            L * rows.size(), chi, kk, true, gatherU(rows), m, [&](size_t b, size_t e, const complex* buf, size_t ld) {
+                for (size_t x = b; x < e; ++x) {
+                    const complex* src = buf + (x - b) * ld;
+                    std::copy(src, src + kk, &NU.a[((x / rows.size()) * Du + rows[x % rows.size()]) * kk]);
+                }
+            });
+    }
+    for (const Class& c : cV) {
+        std::vector<complex> m(kk * chi, ZERO_CMPLX);
+        for (size_t k = 0U; k < K; ++k) {
+            for (size_t o = 0U; o < kk; ++o) {
+                for (size_t b = 0U; b < chi; ++b) {
+                    m[o * chi + b] += c.f[k] * Wc[o * KC + k * chi + b];
+                }
+            }
+        }
+        const std::vector<size_t>& rows = c.rows;
+        ChunkedProject(
+            rows.size() * R, chi, kk, false, gatherV(rows), m, [&](size_t b, size_t e, const complex* buf, size_t ld) {
+                for (size_t o = 0U; o < kk; ++o) {
+                    for (size_t x = b; x < e;) {
+                        const size_t r = x % R, len = std::min(R - r, e - x);
+                        const complex* src = buf + o * ld + (x - b);
+                        std::copy(src, src + len, &NV.a[(o * Dv + rows[x / R]) * R + r]);
+                        x += len;
+                    }
+                }
+            });
+    }
+    if (basis) {
+        QBridgeHostMtrx(basisSide ? NV : NU, basisBit, basis);
+    }
+
+    bond[u] = bondBits(kk);
+    StoreTensor(u, NU);
+    StoreTensor(v, NV);
+    center = u;
+    ++flushes;
+    return true;
+}
+
+// Eigenbasis (columns of v) and eigenvalues of a 2x2 unitary; false if m is not unitary.
+static bool QBridgeEigen2(const complex* m, complex* v, complex* lam)
+{
+    typedef std::complex<double> dc;
+    const dc a((double)m[0U].real(), (double)m[0U].imag()), b((double)m[1U].real(), (double)m[1U].imag()),
+        c((double)m[2U].real(), (double)m[2U].imag()), d((double)m[3U].real(), (double)m[3U].imag());
+    const double tol = 64.0 * (double)FP_NORM_EPSILON;
+    if ((std::abs(std::norm(a) + std::norm(c) - 1.0) > tol) || (std::abs(std::norm(b) + std::norm(d) - 1.0) > tol) ||
+        (std::abs(std::conj(a) * b + std::conj(c) * d) > tol)) {
+        return false;
+    }
+    dc v0[2]{ 1.0, 0.0 };
+    if ((std::abs(b) + std::abs(c)) > tol) {
+        // m = p (x I + i (n . sigma)), with p^2 = det(m): eigenvectors are those of the Hermitian n . sigma.
+        const dc p = std::sqrt(a * d - b * c), i(0.0, 1.0);
+        const dc h01 = ((b / p) - std::conj(c / p)) / (2.0 * i);
+        const double h00 = (((a / p) - (d / p)) / (2.0 * i)).real();
+        const double s = std::sqrt(h00 * h00 + std::norm(h01));
+        if (h00 >= 0.0) {
+            v0[0] = s + h00;
+            v0[1] = std::conj(h01);
+        } else {
+            v0[0] = h01;
+            v0[1] = s - h00;
+        }
+        const double nrm = std::sqrt(std::norm(v0[0]) + std::norm(v0[1]));
+        v0[0] /= nrm;
+        v0[1] /= nrm;
+    }
+    const dc v1[2]{ -std::conj(v0[1]), std::conj(v0[0]) };
+    const dc l0 = std::conj(v0[0]) * (a * v0[0] + b * v0[1]) + std::conj(v0[1]) * (c * v0[0] + d * v0[1]);
+    const dc l1 = std::conj(v1[0]) * (a * v1[0] + b * v1[1]) + std::conj(v1[1]) * (c * v1[0] + d * v1[1]);
+    auto cast = [](const dc& z) { return complex((real1)z.real(), (real1)z.imag()); };
+    v[0U] = cast(v0[0]);
+    v[1U] = cast(v1[0]);
+    v[2U] = cast(v0[1]);
+    v[3U] = cast(v1[1]);
+    lam[0U] = cast(l0);
+    lam[1U] = cast(l1);
+    // An exact unit eigenvalue leaves fewer classes (and exact zeros) in FastDiagonal().
+    for (int k = 0; k < 2; ++k) {
+        if (std::abs((k ? l1 : l0) - 1.0) <= tol) {
+            lam[k] = ONE_CMPLX;
+        }
+    }
+    return true;
+}
+
+void QBridge::Controlled(
+    const std::vector<bitLenInt>& controls, const complex* mtrx, bitLenInt target, const std::vector<bool>& on)
+{
+    std::vector<bitLenInt> all(controls);
+    all.push_back(target);
+    ThrowIfQbIdArrayIsBad(all, qubitCount, "QBridge controlled gate qubit index out of range!");
+
+    bitLenInt pt, it;
+    Locate(target, pt, it);
+    std::set<bitLenInt> ps{ pt };
+    std::vector<size_t> mask(patchCount, 0U), val(patchCount, 0U);
+    std::vector<bitLenInt> lc;
+    size_t nOn = 0U;
+    bitCapInt perm = ZERO_BCI;
+    for (size_t j = 0U; j < controls.size(); ++j) {
+        bitLenInt p, i;
+        Locate(controls[j], p, i);
+        ps.insert(p);
+        lc.push_back(i);
+        mask[p] |= (size_t)1U << i;
+        if (on[j]) {
+            ++nOn;
+            val[p] |= (size_t)1U << i;
+            bi_or_ip(&perm, pow2((bitLenInt)j));
+        }
+    }
+
+    if (ps.size() == 1U) {
+        // Every qubit is in one patch: native, and no bond is affected.
+        if (controls.empty()) {
+            Eng(pt)->Mtrx(mtrx, it);
+        } else if (nOn == controls.size()) {
+            Eng(pt)->MCMtrx(lc, mtrx, it);
+        } else if (!nOn) {
+            Eng(pt)->MACMtrx(lc, mtrx, it);
+        } else {
+            Eng(pt)->UCMtrx(lc, mtrx, it, perm);
+        }
+        return;
+    }
+
+    // Each patch passes "are all controls so far on?" toward the target's patch, which applies the gate or the
+    // identity. (I (x) I + P (x) (U - I) would also have 2 terms, but they are far from orthogonal, which costs
+    // precision when the bonds are truncated.)
+    const std::vector<bitLenInt> path = Span(ps);
+    const size_t tb = (size_t)1U << it;
+
+    complex basis[4U], lam[2U];
+    if (IsFastPair(path) && QBridgeEigen2(mtrx, basis, lam)) {
+        auto factor = [&](bitLenInt p) {
+            return [&, p](size_t k, size_t d) {
+                const bool isOn = (d & mask[p]) == val[p];
+                if (p != pt) {
+                    return (isOn == (k == 1U)) ? ONE_CMPLX : ZERO_CMPLX;
+                }
+                return (k && isOn) ? lam[(d & tb) ? 1U : 0U] : ONE_CMPLX;
+            };
+        };
+        const bool isDiagonal = (basis[2U] == ZERO_CMPLX);
+        FastDiagonal(
+            path[0U], factor(path[0U]), factor(path[1U]), (pt == path[1U]) ? 1 : 0, tb, isDiagonal ? nullptr : basis);
+        return;
+    }
+
+    const size_t tp = std::distance(path.begin(), std::find(path.begin(), path.end(), pt));
+    // (An edge, -1, counts as "on.")
+    ApplyMpo(path, std::vector<std::vector<int>>(path.size() - 1U, std::vector<int>{ 0, 1 }),
+        { [&](size_t i, int sl, int sr, size_t d, size_t& o, complex& amp) {
+             const bitLenInt p = path[i];
+             const bool isOn = (d & mask[p]) == val[p];
+             if (i != tp) {
+                 const int in = (i < tp) ? sl : sr, out = (i < tp) ? sr : sl;
+                 return (out == 1) == (in && isOn);
+             }
+             if (sl && sr && isOn) {
+                 amp = mtrx[(d & tb) ? 3U : 0U];
+             }
+             return amp != ZERO_CMPLX;
+         },
+            [&](size_t i, int sl, int sr, size_t d, size_t& o, complex& amp) {
+                // The off-diagonal part of the gate
+                const bitLenInt p = path[i];
+                if ((i != tp) || !sl || !sr || ((d & mask[p]) != val[p])) {
+                    return false;
+                }
+                o = d ^ tb;
+                amp = mtrx[(d & tb) ? 1U : 2U];
+                return amp != ZERO_CMPLX;
+            } });
+}
+
+void QBridge::ControlledSwap(
+    const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b, const std::vector<bool>& on)
+{
+    if (controls.empty()) {
+        return Swap(a, b);
+    }
+    std::vector<bitLenInt> c(controls);
+    std::vector<bool> o(on);
+    c.push_back(a);
+    o.push_back(true);
+    std::vector<bitLenInt> all(c);
+    all.push_back(b);
+    ThrowIfQbIdArrayIsBad(all, qubitCount, "QBridge controlled swap qubit index out of range!");
+    // (With a and b in one patch, only the middle gate is bridged.)
+    CNOT(b, a);
+    Controlled(c, QB_X, b, o);
+    CNOT(b, a);
+}
+
+void QBridge::CSwap(const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b)
+{
+    bitLenInt p;
+    if (InOnePatch({ &controls }, { a, b }, p)) {
+        Eng(p)->CSwap(ToLocal(p, controls), a - patchStart[p], b - patchStart[p]);
+        return;
+    }
+    ControlledSwap(controls, a, b, std::vector<bool>(controls.size(), true));
+}
+
+void QBridge::AntiCSwap(const std::vector<bitLenInt>& controls, bitLenInt a, bitLenInt b)
+{
+    bitLenInt p;
+    if (InOnePatch({ &controls }, { a, b }, p)) {
+        Eng(p)->AntiCSwap(ToLocal(p, controls), a - patchStart[p], b - patchStart[p]);
+        return;
+    }
+    ControlledSwap(controls, a, b, std::vector<bool>(controls.size(), false));
+}
+
+void QBridge::UniformlyControlledSingleBit(
+    const std::vector<bitLenInt>& controls, bitLenInt target, const complex* mtrxs)
+{
+    bitLenInt p;
+    if (InOnePatch({ &controls }, { target }, p)) {
+        Eng(p)->UniformlyControlledSingleBit(ToLocal(p, controls), target - patchStart[p], mtrxs);
+        return;
+    }
+    // One bridged gate per control permutation
+    for (size_t j = 0U; j < ((size_t)1U << controls.size()); ++j) {
+        std::vector<bool> on(controls.size());
+        for (size_t i = 0U; i < controls.size(); ++i) {
+            on[i] = (j >> i) & 1U;
+        }
+        const complex* m = mtrxs + 4U * j;
+        if ((m[0U] == ONE_CMPLX) && (m[1U] == ZERO_CMPLX) && (m[2U] == ZERO_CMPLX) && (m[3U] == ONE_CMPLX)) {
+            continue;
+        }
+        Controlled(controls, m, target, on);
+    }
+}
+
+void QBridge::PhaseParity(real1_f radians, const std::vector<bitLenInt>& qubits)
+{
+    if (qubits.empty()) {
+        return;
+    }
+    bitLenInt p0;
+    if (InOnePatch({ &qubits }, {}, p0)) {
+        bitCapInt m = ZERO_BCI;
+        for (const bitLenInt& q : qubits) {
+            bi_or_ip(&m, pow2(q - patchStart[p0]));
+        }
+        Eng(p0)->PhaseParity(radians, m);
+        return;
+    }
+    std::set<bitLenInt> ps;
+    std::vector<size_t> mask(patchCount, 0U);
+    for (const bitLenInt& q : qubits) {
+        bitLenInt p, i;
+        Locate(q, p, i);
+        ps.insert(p);
+        mask[p] |= (size_t)1U << i;
+    }
+    const complex odd = std::polar(ONE_R1, (real1)(radians / 2));
+    const complex phase[2U]{ std::conj(odd), odd };
+    const std::vector<bitLenInt> path = Span(ps);
+    ApplyDiagonal(path, [&](size_t i, int sl, int sr, size_t d) {
+        size_t v = d & mask[path[i]];
+        for (size_t s = 4U * sizeof(size_t); s; s >>= 1U) {
+            v ^= v >> s;
+        }
+        const int parity = (int)(v & 1U) ^ ((sl < 0) ? 0 : sl);
+        if (sr < 0) {
+            return phase[parity];
+        }
+        return (sr == parity) ? ONE_CMPLX : ZERO_CMPLX;
+    });
+}
+
+void QBridge::FanPhase(bitLenInt target, const std::vector<std::pair<bitLenInt, real1_f>>& angles)
+{
+    // Product over (q, angle) of diag(1, 1, 1, e^(i angle)) on (q, target): one bridged step at most, however many
+    // qubits it touches in the other patches.
+    bitLenInt pt, it;
+    Locate(target, pt, it);
+    std::set<bitLenInt> ps{ pt };
+    std::vector<std::vector<real1_f>> per(patchCount);
+    for (const auto& qa : angles) {
+        bitLenInt p, i;
+        Locate(qa.first, p, i);
+        if (p == pt) {
+            Eng(pt)->MCPhase({ i }, ONE_CMPLX, std::polar(ONE_R1, (real1)qa.second), it);
+            continue;
+        }
+        ps.insert(p);
+        per[p].resize(patchSize[p], ZERO_R1_F);
+        per[p][i] += qa.second;
+    }
+    if (ps.size() == 1U) {
+        return;
+    }
+    const std::vector<bitLenInt> path = Span(ps);
+    std::vector<std::vector<complex>> table(path.size());
+    for (size_t i = 0U; i < path.size(); ++i) {
+        const std::vector<real1_f>& ang = per[path[i]];
+        if (ang.empty()) {
+            continue;
+        }
+        table[i].assign((size_t)1U << patchSize[path[i]], ONE_CMPLX);
+        for (size_t b = 0U; b < ang.size(); ++b) {
+            const complex f = std::polar(ONE_R1, (real1)ang[b]);
+            const size_t bit = (size_t)1U << b;
+            for (size_t d = 0U; d < bit; ++d) {
+                table[i][d | bit] = table[i][d] * f;
+            }
+        }
+    }
+    ApplyDiagonal(path, [&](size_t i, int sl, int sr, size_t d) {
+        if ((sl >= 0) && (sr >= 0) && (sl != sr)) {
+            return ZERO_CMPLX;
+        }
+        const int k = std::max(sl, sr);
+        if (path[i] == pt) {
+            return ((int)((d >> it) & 1U) == k) ? ONE_CMPLX : ZERO_CMPLX;
+        }
+        return (k && !table[i].empty()) ? table[i][d] : ONE_CMPLX;
+    });
+}
+
+// Angle of QInterface::PhaseRootN(n) or IPhaseRootN(n), n > 0, from the same expression (it picks a branch of -1^x)
+static real1_f QBridgeRootAngle(size_t n, bool isInverse)
+{
+    if (n > 60U) {
+        return ZERO_R1_F;
+    }
+    const real1 x = (real1)(ONE_R1 / pow2Ocl(n - 1U));
+    return (real1_f)std::arg(std::pow(-ONE_CMPLX, isInverse ? -x : x));
+}
+
+void QBridge::QFTR(const std::vector<bitLenInt>& qubits)
+{
+    bitLenInt p;
+    if (qubits.empty()) {
+        return;
+    }
+    if (InOnePatch({ &qubits }, {}, p)) {
+        Eng(p)->QFTR(ToLocal(p, qubits));
+        return;
+    }
+    for (size_t i = qubits.size(); i > 0U; --i) {
+        const bitLenInt t = qubits[i - 1U];
+        H(t);
+        std::vector<std::pair<bitLenInt, real1_f>> angles;
+        for (size_t j = 0U; (j + 1U) < i; ++j) {
+            angles.emplace_back(qubits[i - (j + 2U)], QBridgeRootAngle(j + 2U, false));
+        }
+        FanPhase(t, angles);
+    }
+}
+
+void QBridge::IQFTR(const std::vector<bitLenInt>& qubits)
+{
+    bitLenInt p;
+    if (qubits.empty()) {
+        return;
+    }
+    if (InOnePatch({ &qubits }, {}, p)) {
+        Eng(p)->IQFTR(ToLocal(p, qubits));
+        return;
+    }
+    for (size_t i = 0U; i < qubits.size(); ++i) {
+        std::vector<std::pair<bitLenInt, real1_f>> angles;
+        for (size_t j = 0U; j < i; ++j) {
+            angles.emplace_back(qubits[i - (j + 1U)], QBridgeRootAngle(j + 2U, true));
+        }
+        FanPhase(qubits[i], angles);
+        H(qubits[i]);
+    }
+}
+
+// --- arithmetic --------------------------------------------------------------------
+//
+// ALU operations whose qubits all share one patch run on that patch engine's native ALU. A permutation (with phases)
+// of the data basis is unitary on the patch alone, so, like any other in-patch gate, it leaves every bond as it was.
+// What an engine must not do on its own is measure: its marginals are the true ones only at the orthogonality centre.
+// So registers that Qrack's ALU resets or reads out are collapsed through the bridge first, and operations that can be
+// non-unitary outside of their valid domain (e.g. DIV) move the centre to their patch before they run.
+
+bool QBridge::InOnePatch(
+    const std::vector<const std::vector<bitLenInt>*>& regs, const std::vector<bitLenInt>& others, bitLenInt& p) const
+{
+    std::vector<bitLenInt> all(others);
+    for (const auto& r : regs) {
+        all.insert(all.end(), r->begin(), r->end());
+    }
+    ThrowIfQbIdArrayIsBad(all, qubitCount, "QBridge qubit index out of range!");
+    p = 0U;
+    for (size_t j = 0U; j < all.size(); ++j) {
+        bitLenInt q, i;
+        Locate(all[j], q, i);
+        if (j && (q != p)) {
+            return false;
+        }
+        p = q;
+    }
+    return true;
+}
+
+std::vector<bitLenInt> QBridge::ToLocal(bitLenInt p, const std::vector<bitLenInt>& qubits) const
+{
+    std::vector<bitLenInt> l(qubits);
+    for (bitLenInt& q : l) {
+        q -= patchStart[p];
+    }
+    return l;
+}
+
+bitLenInt QBridge::RequireOnePatch(const char* name, const std::vector<const std::vector<bitLenInt>*>& regs,
+    const std::vector<bitLenInt>& others) const
+{
+    bitLenInt p;
+    if (!InOnePatch(regs, others, p)) {
+        throw std::domain_error(
+            std::string("QBridge::") + name + ": all qubits of this operation must lie within one patch!");
+    }
+    return p;
+}
+
+void QBridge::OnRegisters(bitLenInt p, const std::vector<const std::vector<bitLenInt>*>& regs,
+    const std::vector<bitLenInt>& others,
+    const std::function<void(QInterfacePtr, const std::vector<bitLenInt>&, const std::vector<bitLenInt>&)>& fn)
+{
+    // Qrack's ALU takes contiguous registers: bring scattered ones together with in-patch swaps, and undo them after.
+    QInterfacePtr eng = Eng(p);
+    std::vector<std::vector<bitLenInt>> lr;
+    std::vector<bitLenInt> starts;
+    bool isContiguous = true;
+    for (const auto& r : regs) {
+        lr.push_back(ToLocal(p, *r));
+        for (size_t i = 1U; i < r->size(); ++i) {
+            isContiguous &= ((*r)[i] == ((*r)[0U] + i));
+        }
+    }
+    std::vector<bitLenInt> lo = ToLocal(p, others);
+    std::vector<std::pair<bitLenInt, bitLenInt>> swaps;
+    if (!isContiguous) {
+        std::vector<bitLenInt> at(patchSize[p]), who(patchSize[p]);
+        std::iota(at.begin(), at.end(), 0U);
+        std::iota(who.begin(), who.end(), 0U);
+        bitLenInt next = 0U;
+        for (std::vector<bitLenInt>& r : lr) {
+            for (bitLenInt& q : r) {
+                const bitLenInt from = at[q], other = who[next];
+                if (from != next) {
+                    eng->Swap(next, from);
+                    swaps.emplace_back(next, from);
+                    std::swap(at[q], at[other]);
+                    std::swap(who[next], who[from]);
+                }
+                ++next;
+            }
+        }
+        for (std::vector<bitLenInt>& r : lr) {
+            for (bitLenInt& q : r) {
+                q = at[q];
+            }
+        }
+        for (bitLenInt& q : lo) {
+            q = at[q];
+        }
+    }
+    for (const std::vector<bitLenInt>& r : lr) {
+        starts.push_back(r.empty() ? 0U : r[0U]);
+    }
+    auto undo = [&]() {
+        for (auto it = swaps.rbegin(); it != swaps.rend(); ++it) {
+            eng->Swap(it->first, it->second);
+        }
+    };
+    try {
+        fn(eng, starts, lo);
+    } catch (...) {
+        undo();
+        throw;
+    }
+    undo();
+}
+
+bool QBridge::IsZero(bitLenInt q)
+{
+    // A zero marginal in the patch ket is zero whatever the bonds connect to: no need to move the centre.
+    bitLenInt p, i;
+    Locate(q, p, i);
+    QInterfacePtr eng = Eng(p);
+    const real1_f pr = eng->Prob(DataPos(p, i));
+    if (pr > (real1_f)FP_NORM_EPSILON) {
+        return false;
+    }
+    if (pr > ZERO_R1_F) {
+        eng->ForceM(DataPos(p, i), false, true, true); // drop the rounding residue
+    }
+    return true;
+}
+
+void QBridge::ResetBits(const std::vector<bitLenInt>& qubits)
+{
+    for (const bitLenInt& q : qubits) {
+        if (!IsZero(q) && M(q)) {
+            X(q);
+        }
+    }
+}
+
+void QBridge::CenterOn(bitLenInt p)
+{
+    Compress((deferring > 0) || (lazyBonds > 0U), true);
+    if (!isRing) {
+        Sweep(p, p, true, true);
+    }
+}
+
+void QBridge::AddConst(bitCapInt toAdd, const std::vector<bitLenInt>& allBits, const std::vector<bitLenInt>& controls)
+{
+    // Bits below the lowest set bit of toAdd are not changed or read, so fewer patches might be involved.
+    size_t low = 0U;
+    while ((low < allBits.size()) && !QBridgeBit(toAdd, low)) {
+        ++low;
+    }
+    const std::vector<bitLenInt> bits(allBits.begin() + low, allBits.end());
+    if (bits.empty()) {
+        return;
+    }
+    bitLenInt p0;
+    const bool isLocal = InOnePatch({ &bits, &controls }, {}, p0);
+    toAdd = (toAdd >> (bitLenInt)low) & (pow2(bits.size()) - ONE_BCI);
+    if (isLocal) {
+        OnRegisters(p0, { &bits }, controls,
+            [&](QInterfacePtr e, const std::vector<bitLenInt>& s, const std::vector<bitLenInt>& c) {
+                if (c.empty()) {
+                    e->INC(toAdd, s[0U], bits.size());
+                } else {
+                    e->CINC(toAdd, s[0U], bits.size(), c);
+                }
+            });
+        return;
+    }
+
+    struct Site {
+        std::vector<bitLenInt> reg; // data bits of the register, least significant first
+        size_t add = 0U, ctrl = 0U;
+        std::vector<size_t> out[2U]; // d -> (d', carry out in the top bit), by carry in
+    };
+    std::set<bitLenInt> ps;
+    for (const bitLenInt& q : controls) {
+        bitLenInt p, i;
+        Locate(q, p, i);
+        ps.insert(p);
+    }
+    for (const bitLenInt& q : bits) {
+        bitLenInt p, i;
+        Locate(q, p, i);
+        ps.insert(p);
+    }
+    const std::vector<bitLenInt> path = Span(ps);
+    const size_t P = path.size();
+    std::vector<size_t> at(patchCount, 0U);
+    for (size_t i = 0U; i < P; ++i) {
+        at[path[i]] = i;
+    }
+    std::vector<Site> site(P);
+    bool isUp = true, isDown = true;
+    size_t prev = 0U, regLo = P, regHi = 0U, ctrlLo = P, ctrlHi = 0U;
+    for (size_t j = 0U; j < bits.size(); ++j) {
+        bitLenInt p, i;
+        Locate(bits[j], p, i);
+        const size_t x = at[p];
+        if (j) {
+            isUp &= (x >= prev);
+            isDown &= (x <= prev);
+        }
+        prev = x;
+        regLo = std::min(regLo, x);
+        regHi = std::max(regHi, x);
+        if (QBridgeBit(toAdd, j)) {
+            site[x].add |= (size_t)1U << site[x].reg.size();
+        }
+        site[x].reg.push_back(i);
+    }
+    if (!isUp && !isDown) {
+        throw std::domain_error("QBridge::INC/DEC/CINC/CDEC: a register that spans patches must run through them in "
+                                "order, so that its carry crosses each cut only once!");
+    }
+    for (const bitLenInt& q : controls) {
+        bitLenInt p, i;
+        Locate(q, p, i);
+        const size_t x = at[p];
+        ctrlLo = std::min(ctrlLo, x);
+        ctrlHi = std::max(ctrlHi, x);
+        site[x].ctrl |= (size_t)1U << i;
+    }
+
+    const size_t carryBit = (size_t)1U << (8U * sizeof(size_t) - 1U);
+    for (size_t x = 0U; x < P; ++x) {
+        Site& s = site[x];
+        if (s.reg.empty()) {
+            continue;
+        }
+        const size_t D = (size_t)1U << patchSize[path[x]], top = (size_t)1U << s.reg.size();
+        for (size_t c = 0U; c < 2U; ++c) {
+            s.out[c].resize(D);
+            ParRange(D, 4096U, [&](size_t b, size_t e, unsigned th) {
+                for (size_t d = b; d < e; ++d) {
+                    size_t v = 0U, o = d;
+                    for (size_t j = 0U; j < s.reg.size(); ++j) {
+                        v |= ((d >> s.reg[j]) & 1U) << j;
+                    }
+                    v += s.add + c;
+                    for (size_t j = 0U; j < s.reg.size(); ++j) {
+                        const size_t bit = (size_t)1U << s.reg[j];
+                        o = ((v >> j) & 1U) ? (o | bit) : (o & ~bit);
+                    }
+                    s.out[c][d] = o | ((v & top) ? carryBit : 0U);
+                }
+            });
+        }
+    }
+
+    // States of a cut: the operation is off and no off control was seen yet (to its left), off for sure, on with
+    // carry 0, or on with carry 1. Only the states that both sides of a cut can reach are kept.
+    enum { OFF_MAYBE = 0, OFF = 1, ON_0 = 2, ON_1 = 3 };
+    std::vector<std::vector<int>> states(P - 1U);
+    for (size_t j = 0U; (j + 1U) < P; ++j) {
+        if (!controls.empty() && (ctrlHi > j)) {
+            states[j].push_back(OFF_MAYBE);
+        }
+        if (!controls.empty() && (ctrlLo <= j)) {
+            states[j].push_back(OFF);
+        }
+        states[j].push_back(ON_0);
+        if ((regLo <= j) && (regHi > j)) {
+            states[j].push_back(ON_1);
+        }
+    }
+    ApplyMpo(path, states, { [&](size_t i, int sl, int sr, size_t d, size_t& o, complex& amp) {
+        const Site& s = site[i];
+        const bool ctrlOn = (d & s.ctrl) == s.ctrl;
+        const bool isOnL = (sl >= ON_0), isOnR = (sr >= ON_0);
+        if ((sl >= 0) && (sr >= 0) && (isOnL != isOnR)) {
+            return false;
+        }
+        if (!isOnL && !isOnR) {
+            const int next = ((sl == OFF) || !ctrlOn) ? OFF : OFF_MAYBE;
+            return next == ((sr < 0) ? OFF : sr);
+        }
+        if (!ctrlOn) {
+            return false;
+        }
+        if (s.reg.empty()) {
+            return (sl < 0) || (sr < 0) || (sl == sr);
+        }
+        // The carry enters from the side of the less significant bits, and leaves on the other.
+        const int in = isUp ? sl : sr, out = isUp ? sr : sl;
+        const size_t v = s.out[(in == ON_1) ? 1U : 0U][d];
+        const bool isLast = (i == (isUp ? regHi : regLo));
+        if ((out >= 0) && ((out == ON_1) != (!isLast && (bool)(v & carryBit)))) {
+            return false;
+        }
+        o = v & ~carryBit;
+        return true;
+    } });
+}
+
+void QBridge::INC(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits)
+{
+    AddConst(toAdd, bits, std::vector<bitLenInt>());
+}
+void QBridge::DEC(const bitCapInt& toSub, const std::vector<bitLenInt>& bits)
+{
+    CDEC(toSub, bits, std::vector<bitLenInt>());
+}
+void QBridge::CINC(const bitCapInt& toAdd, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls)
+{
+    AddConst(toAdd, bits, controls);
+}
+void QBridge::CDEC(const bitCapInt& toSub, const std::vector<bitLenInt>& bits, const std::vector<bitLenInt>& controls)
+{
+    const bitCapInt power = pow2(bits.size());
+    const bitCapInt sub = toSub & (power - ONE_BCI);
+    AddConst(power - sub, bits, controls);
+}
+
+#if ENABLE_ALU
+static QAluPtr QBridgeAlu(QInterfacePtr eng)
+{
+    QAluPtr alu = std::dynamic_pointer_cast<QAlu>(eng);
+    if (!alu) {
+        throw std::domain_error("QBridge: this patch engine type has no ALU!");
+    }
+    return alu;
+}
+
+typedef std::vector<bitLenInt> QbList;
+
+void QBridge::INCS(const bitCapInt& toAdd, const QbList& bits, bitLenInt overflow)
+{
+    const bitLenInt p = RequireOnePatch("INCS", { &bits }, { overflow });
+    OnRegisters(p, { &bits }, { overflow },
+        [&](QInterfacePtr e, const QbList& s, const QbList& o) { e->INCS(toAdd, s[0U], bits.size(), o[0U]); });
+}
+void QBridge::DECS(const bitCapInt& toSub, const QbList& bits, bitLenInt overflow)
+{
+    const bitCapInt power = pow2(bits.size());
+    INCS((power - (toSub & (power - ONE_BCI))) & (power - ONE_BCI), bits, overflow);
+}
+void QBridge::INCC(const bitCapInt& toAdd, const QbList& bits, bitLenInt carry)
+{
+    const bitLenInt p = RequireOnePatch("INCC", { &bits }, { carry });
+    CollapseCarry(carry);
+    OnRegisters(p, { &bits }, { carry },
+        [&](QInterfacePtr e, const QbList& s, const QbList& o) { e->INCC(toAdd, s[0U], bits.size(), o[0U]); });
+}
+void QBridge::DECC(const bitCapInt& toSub, const QbList& bits, bitLenInt carry)
+{
+    const bitLenInt p = RequireOnePatch("DECC", { &bits }, { carry });
+    CollapseCarry(carry);
+    OnRegisters(p, { &bits }, { carry },
+        [&](QInterfacePtr e, const QbList& s, const QbList& o) { e->DECC(toSub, s[0U], bits.size(), o[0U]); });
+}
+
+void QBridge::OutOfPlace(const char* name, bool mayProject, const QbList& in, const QbList& out, const QbList& controls,
+    const std::function<void(QInterfacePtr, bitLenInt, bitLenInt, bitLenInt, const QbList&)>& fn)
+{
+    if (in.size() != out.size()) {
+        throw std::invalid_argument(std::string("QBridge::") + name + ": register lengths differ!");
+    }
+    if (in.empty()) {
+        return;
+    }
+    const bitLenInt p = RequireOnePatch(name, { &in, &out }, controls);
+    if (mayProject) {
+        CenterOn(p);
+    }
+    OnRegisters(p, { &in, &out }, controls,
+        [&](QInterfacePtr e, const QbList& s, const QbList& c) { fn(e, s[0U], s[1U], in.size(), c); });
+    if (mayProject) {
+        QInterfacePtr eng = Eng(p);
+        eng->UpdateRunningNorm();
+        eng->NormalizeState();
+    }
+}
+
+void QBridge::CMUL(const bitCapInt& toMul, const QbList& inOut, const QbList& carry, const QbList& controls)
+{
+    RequireOnePatch("MUL/CMUL", { &inOut, &carry }, controls);
+    ResetBits(carry);
+    if (bi_compare_0(toMul) == 0) {
+        return ResetBits(inOut);
+    }
+    if (bi_compare_1(toMul) == 0) {
+        return;
+    }
+    // (Past 2^length, high bits of the product are lost.)
+    OutOfPlace("MUL/CMUL", bi_compare(toMul, pow2(inOut.size())) > 0, inOut, carry, controls,
+        [&](QInterfacePtr e, bitLenInt i, bitLenInt o, bitLenInt n, const QbList& c) {
+            if (c.empty()) {
+                QBridgeAlu(e)->MUL(toMul, i, o, n);
+            } else {
+                QBridgeAlu(e)->CMUL(toMul, i, o, n, c);
+            }
+        });
+}
+void QBridge::CDIV(const bitCapInt& toDiv, const QbList& inOut, const QbList& carry, const QbList& controls)
+{
+    if (bi_compare_0(toDiv) == 0) {
+        throw std::invalid_argument("QBridge::DIV/CDIV by zero!");
+    }
+    OutOfPlace("DIV/CDIV", bi_compare_1(toDiv) != 0, inOut, carry, controls,
+        [&](QInterfacePtr e, bitLenInt i, bitLenInt o, bitLenInt n, const QbList& c) {
+            if (c.empty()) {
+                QBridgeAlu(e)->DIV(toDiv, i, o, n);
+            } else {
+                QBridgeAlu(e)->CDIV(toDiv, i, o, n, c);
+            }
+        });
+}
+static void QBridgeCheckModN(const bitCapInt& modN, const QbList& out)
+{
+    if ((bi_compare_0(modN) == 0) || (bi_compare(modN, pow2(out.size())) > 0)) {
+        throw std::invalid_argument("QBridge: the modulus must be positive, and fit in the output register!");
+    }
+}
+
+void QBridge::CMULModNOut(
+    const bitCapInt& toMul, const bitCapInt& modN, const QbList& in, const QbList& out, const QbList& controls)
+{
+    RequireOnePatch("MULModNOut/CMULModNOut", { &in, &out }, controls);
+    QBridgeCheckModN(modN, out);
+    ResetBits(out);
+    OutOfPlace("MULModNOut/CMULModNOut", false, in, out, controls,
+        [&](QInterfacePtr e, bitLenInt i, bitLenInt o, bitLenInt n, const QbList& c) {
+            if (c.empty()) {
+                e->MULModNOut(toMul, modN, i, o, n);
+            } else {
+                e->CMULModNOut(toMul, modN, i, o, n, c);
+            }
+        });
+}
+void QBridge::CIMULModNOut(
+    const bitCapInt& toMul, const bitCapInt& modN, const QbList& in, const QbList& out, const QbList& controls)
+{
+    QBridgeCheckModN(modN, out);
+    OutOfPlace("IMULModNOut/CIMULModNOut", true, in, out, controls,
+        [&](QInterfacePtr e, bitLenInt i, bitLenInt o, bitLenInt n, const QbList& c) {
+            if (c.empty()) {
+                e->IMULModNOut(toMul, modN, i, o, n);
+            } else {
+                e->CIMULModNOut(toMul, modN, i, o, n, c);
+            }
+        });
+}
+void QBridge::CPOWModNOut(
+    const bitCapInt& base, const bitCapInt& modN, const QbList& in, const QbList& out, const QbList& controls)
+{
+    RequireOnePatch("POWModNOut/CPOWModNOut", { &in, &out }, controls);
+    QBridgeCheckModN(modN, out);
+    if (controls.empty() && !out.empty() && (bi_compare_1(base) == 0)) {
+        // (Qrack's special case)
+        ResetBits(out);
+        return X(out[0U]);
+    }
+    // Qrack assumes |0> output, without a reset: anything else is projected away.
+    bool isClean = true;
+    for (const bitLenInt& q : out) {
+        isClean &= IsZero(q);
+    }
+    OutOfPlace("POWModNOut/CPOWModNOut", !isClean, in, out, controls,
+        [&](QInterfacePtr e, bitLenInt i, bitLenInt o, bitLenInt n, const QbList& c) {
+            if (c.empty()) {
+                QBridgeAlu(e)->POWModNOut(base, modN, i, o, n);
+            } else {
+                QBridgeAlu(e)->CPOWModNOut(base, modN, i, o, n, c);
+            }
+        });
+}
+
+void QBridge::IndexedLDA(const QbList& index, const QbList& value, const unsigned char* values)
+{
+    const bitLenInt p = RequireOnePatch("IndexedLDA", { &index, &value }, {});
+    ResetBits(value);
+    OnRegisters(p, { &index, &value }, {}, [&](QInterfacePtr e, const QbList& s, const QbList& o) {
+        QBridgeAlu(e)->IndexedLDA(s[0U], index.size(), s[1U], value.size(), values, false);
+    });
+}
+void QBridge::IndexedADC(const QbList& index, const QbList& value, bitLenInt carry, const unsigned char* values)
+{
+    const bitLenInt p = RequireOnePatch("IndexedADC", { &index, &value }, { carry });
+    CollapseCarry(carry);
+    OnRegisters(p, { &index, &value }, { carry }, [&](QInterfacePtr e, const QbList& s, const QbList& o) {
+        QBridgeAlu(e)->IndexedADC(s[0U], index.size(), s[1U], value.size(), o[0U], values);
+    });
+}
+void QBridge::IndexedSBC(const QbList& index, const QbList& value, bitLenInt carry, const unsigned char* values)
+{
+    const bitLenInt p = RequireOnePatch("IndexedSBC", { &index, &value }, { carry });
+    CollapseCarry(carry);
+    OnRegisters(p, { &index, &value }, { carry }, [&](QInterfacePtr e, const QbList& s, const QbList& o) {
+        QBridgeAlu(e)->IndexedSBC(s[0U], index.size(), s[1U], value.size(), o[0U], values);
+    });
+}
+void QBridge::Hash(const QbList& bits, const unsigned char* values)
+{
+    const bitLenInt p = RequireOnePatch("Hash", { &bits }, {});
+    OnRegisters(p, { &bits }, {},
+        [&](QInterfacePtr e, const QbList& s, const QbList& o) { QBridgeAlu(e)->Hash(s[0U], bits.size(), values); });
+}
+#endif
 
 // --- bond-sized linear algebra -------------------------------------------------
 
@@ -1877,6 +2981,9 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
     for (bitLenInt k = start; k <= end; ++k) {
         T.push_back(TakeTensor(k));
     }
+    for (bitLenInt k = start; k < end; ++k) {
+        MatchBond(T[k - start], T[k + 1U - start]);
+    }
     // Left-isometric up to the centre at `end`.
     for (bitLenInt k = start; k < end; ++k) {
         Tensor& A = T[k - start];
@@ -1955,11 +3062,30 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
         P.a.swap(np);
         bond[k - 1U] = bondBits(kk);
     }
+    if (!toEngine) {
+        // StoreTensor() normalizes each patch, but tensors that stay on the host do not pass through it. The norm of
+        // the state gathers in the centre: rescale it, or it shrinks with every write-back, until its Gram matrix
+        // underflows in single precision.
+        std::vector<complex>& c = T[lo - start].a;
+        double nrm = 0.0;
+        for (const complex& z : c) {
+            nrm += (double)norm(z);
+        }
+        if (nrm > 0.0) {
+            const real1 scale = (real1)(1.0 / std::sqrt(nrm));
+            for (complex& z : c) {
+                z *= scale;
+            }
+        }
+    }
     for (bitLenInt k = start; k <= end; ++k) {
         if (toEngine) {
             StoreTensor(k, T[k - start]);
         } else {
+            // Every patch left on the host must be in `touched` (the range can reach past the touched patches, to
+            // the old centre), or no later Compress() would write it back to an engine.
             hostT[k] = std::move(T[k - start]);
+            touched.insert(k);
         }
     }
     center = lo;
@@ -1970,6 +3096,7 @@ void QBridge::CompressWrap(bool exactOnly)
     // Ring only: recompress the wrap cut (P-1 | 0) locally, from both sides' orthonormal factors.
     const bitLenInt last = patchCount - 1U;
     Tensor A = TakeTensor(last), B = TakeTensor(0U);
+    MatchBond(A, B);
     const size_t w = A.r, bcols = B.d * B.r;
     std::vector<complex> qa, qb;
     std::vector<complex> ra, rb;

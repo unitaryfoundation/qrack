@@ -7944,6 +7944,303 @@ TEST_CASE("test_qbridge_pauli_expectation", "[qbridge]")
     }
 }
 
+static bitLenInt qbridge_bit(bitCapIntOcl x, bitLenInt q) { return (bitLenInt)((x >> q) & 1U); }
+
+// |x> -> |f(x)> on the reference state (f must be one-to-one where the amplitude is nonzero)
+static void qbridge_permute(QInterfacePtr ref, bitLenInt n, std::function<bitCapIntOcl(bitCapIntOcl)> f)
+{
+    std::vector<complex> a((size_t)1U << n), b((size_t)1U << n, ZERO_CMPLX);
+    ref->GetQuantumState(a.data());
+    for (size_t i = 0U; i < a.size(); ++i) {
+        b[f(i)] += a[i];
+    }
+    ref->SetQuantumState(b.data());
+}
+
+static bitCapIntOcl qbridge_get(bitCapIntOcl x, const std::vector<bitLenInt>& r)
+{
+    bitCapIntOcl v = 0U;
+    for (size_t i = 0U; i < r.size(); ++i) {
+        v |= (bitCapIntOcl)qbridge_bit(x, r[i]) << i;
+    }
+    return v;
+}
+
+static bitCapIntOcl qbridge_put(bitCapIntOcl x, const std::vector<bitLenInt>& r, bitCapIntOcl v)
+{
+    for (size_t i = 0U; i < r.size(); ++i) {
+        x = (x & ~((bitCapIntOcl)1U << r[i])) | (((v >> i) & 1U) << r[i]);
+    }
+    return x;
+}
+
+TEST_CASE("test_qbridge_multi_control", "[qbridge]")
+{
+    // Any number of controls over any patches, open and ring, eager and deferred, must match the exact engine.
+    const bitLenInt n = 8U;
+    std::mt19937 g(5U);
+    std::uniform_real_distribution<real1_s> ang(real1_s(-PI_R1), real1_s(PI_R1));
+    for (bitLenInt P = 1U; P <= 4U; ++P) {
+        for (int mode = 0; mode < 4; ++mode) {
+            if ((mode & 1) && (P == 4U)) {
+                continue; // (A ring's bonds are not bounded by its exact Schmidt rank: 8 bond qubits are too few here)
+            }
+            QBridge br({ QINTERFACE_CPU }, n, 8U, P, (mode & 1) != 0);
+            QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
+            qbridge_random_circuit(br, ref, n, 2, 61U + P);
+            if (mode & 2) {
+                br.BeginDeferred();
+            }
+            for (bitLenInt c = 1U; c < n; ++c) {
+                std::vector<bitLenInt> q(n);
+                std::iota(q.begin(), q.end(), 0U);
+                std::shuffle(q.begin(), q.end(), g);
+                const std::vector<bitLenInt> ctrl(q.begin(), q.begin() + c);
+                const real1_f th = ang(g), ph = ang(g), lm = ang(g);
+                const real1 cs = (real1)cos(th / 2), sn = (real1)sin(th / 2);
+                const complex m[4U]{ complex(cs, ZERO_R1), -sn * std::polar(ONE_R1, (real1)lm),
+                    sn * std::polar(ONE_R1, (real1)ph), cs * std::polar(ONE_R1, (real1)(ph + lm)) };
+                const bitCapInt perm = (bitCapIntOcl)(g() & ((1U << c) - 1U));
+                br.UCMtrx(ctrl, m, q[c], perm);
+                ref->UCMtrx(ctrl, m, q[c], perm);
+                br.MCMtrx(ctrl, m, q[c]);
+                ref->MCMtrx(ctrl, m, q[c]);
+                br.MACMtrx(ctrl, m, q[c]);
+                ref->MACMtrx(ctrl, m, q[c]);
+                br.PhaseParity(ph, ctrl);
+                bitCapInt mask = ZERO_BCI;
+                for (const bitLenInt& b : ctrl) {
+                    bi_or_ip(&mask, pow2(b));
+                }
+                ref->PhaseParity(ph, mask);
+                if ((c + 1U) < n) {
+                    br.CSwap(ctrl, q[c], q[c + 1U]);
+                    ref->CSwap(ctrl, q[c], q[c + 1U]);
+                    br.AntiCSwap(ctrl, q[c], q[c + 1U]);
+                    ref->AntiCSwap(ctrl, q[c], q[c + 1U]);
+                }
+            }
+            std::vector<bitLenInt> all = QBridge::Range(1U, n - 1U);
+            br.QFTR(all);
+            ref->QFTR(all);
+            br.X(0U);
+            ref->X(0U);
+            std::shuffle(all.begin(), all.end(), g);
+            br.IQFTR(all);
+            ref->IQFTR(all);
+            if (mode & 2) {
+                br.EndDeferred();
+            }
+            REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+        }
+    }
+
+    // A Toffoli over three patches of a product state: one sweep, and one bond qubit per cut, like a CNOT.
+    QBridge br({ QINTERFACE_CPU }, 6U, 1U, 3U);
+    for (bitLenInt q = 0U; q < 6U; ++q) {
+        br.H(q);
+    }
+    const complex z[4U]{ ONE_CMPLX, ZERO_CMPLX, ZERO_CMPLX, -ONE_CMPLX };
+    br.MCMtrx({ 0U, 3U }, z, 5U);
+    REQUIRE(br.GetFlushCount() == 1U);
+    REQUIRE(br.GetPeakBonds() == 1U);
+    REQUIRE(br.GetTruncationCount() == 0U);
+}
+
+TEST_CASE("test_qbridge_add", "[qbridge]")
+{
+    // Constant addition, with and without controls, for registers that run up or down through the patches
+    const bitLenInt n = 8U;
+    std::mt19937 g(7U);
+    for (bitLenInt P = 1U; P <= 4U; ++P) {
+        for (int mode = 0; mode < 4; ++mode) {
+            QBridge br({ QINTERFACE_CPU }, n, 8U, P, (mode & 1) != 0);
+            QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
+            qbridge_random_circuit(br, ref, n, 2, 71U + P);
+            for (int k = 0; k < 12; ++k) {
+                std::vector<bitLenInt> reg, ctrl;
+                for (bitLenInt q = 0U; q < n; ++q) {
+                    const unsigned r = g() % 5U;
+                    if (r < 3U) {
+                        reg.push_back(q);
+                    } else if ((r == 3U) && (k & 1)) {
+                        ctrl.push_back(q);
+                    }
+                }
+                if (reg.empty()) {
+                    continue;
+                }
+                if ((mode & 1) && (P > 2U)) {
+                    // (On a ring, the shortest arc can cut a register: keep to the first two patches)
+                    while (reg.back() >= (2U * (n / P))) {
+                        reg.pop_back();
+                        if (reg.empty()) {
+                            reg.push_back(0U);
+                            ctrl.clear();
+                        }
+                    }
+                }
+                if (mode & 2) {
+                    std::reverse(reg.begin(), reg.end());
+                }
+                const bitCapIntOcl a = g() & 0xFFU, mask = ((bitCapIntOcl)1U << reg.size()) - 1U;
+                if (k & 2) {
+                    br.CDEC(a, reg, ctrl);
+                } else {
+                    br.CINC(a, reg, ctrl);
+                }
+                qbridge_permute(ref, n, [&](bitCapIntOcl x) {
+                    if (qbridge_get(x, ctrl) != (((bitCapIntOcl)1U << ctrl.size()) - 1U)) {
+                        return x;
+                    }
+                    const bitCapIntOcl v = qbridge_get(x, reg);
+                    return qbridge_put(x, reg, ((k & 2) ? (v - a) : (v + a)) & mask);
+                });
+            }
+            REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+        }
+    }
+    QBridge br({ QINTERFACE_CPU }, 6U, 3U, 3U);
+    REQUIRE_THROWS_AS(br.INC(1U, { 0U, 5U, 2U }), std::domain_error);
+}
+
+#if ENABLE_ALU
+TEST_CASE("test_qbridge_alu", "[qbridge]")
+{
+    // In-patch ALU on a patch entangled with its neighbours: exact, and no bond, sweep or truncation results.
+    const bitLenInt n = 14U; // two patches of 7
+    const std::vector<bitLenInt> o1{ 7U, 8U }, o2{ 9U, 10U }, scat{ 13U, 7U, 11U }, scat2{ 10U, 12U };
+    QBridge br({ QINTERFACE_CPU }, n, 7U, 2U);
+    QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
+    std::mt19937 g(9U);
+    std::uniform_real_distribution<real1_s> ang(real1_s(-PI_R1), real1_s(PI_R1));
+    auto stir = [&](bool isAll) {
+        for (bitLenInt q = 0U; q < n; ++q) {
+            if (!isAll && ((q == 9U) || (q == 10U))) {
+                continue;
+            }
+            const real1_f th = ang(g), ph = ang(g), lm = ang(g);
+            br.U(q, th, ph, lm);
+            ref->U(q, th, ph, lm);
+        }
+        for (const auto& ab : std::vector<std::pair<bitLenInt, bitLenInt>>{
+                 { 1U, 7U }, { 2U, 8U }, { 3U, 11U }, { 7U, 12U }, { 8U, 13U } }) {
+            br.CNOT(ab.first, ab.second);
+            ref->CNOT(ab.first, ab.second);
+        }
+    };
+    stir(false);
+    const std::vector<bitLenInt> bonds = br.GetBonds();
+    REQUIRE(bonds[0U] > 0U);
+    const size_t sweeps = br.GetFlushCount(), truncations = br.GetTruncationCount();
+    const unsigned char table[4U]{ 2U, 0U, 3U, 1U };
+
+    br.MUL(3U, o1, o2); // carry register is |0>
+    ref->SetReg(9U, 2U, ZERO_BCI);
+    qbridge_permute(ref, n, [&](bitCapIntOcl x) {
+        const bitCapIntOcl v = 3U * qbridge_get(x, o1);
+        return ((x >> 9U) & 3U) ? x : qbridge_put(qbridge_put(x, o1, v & 3U), o2, v >> 2U);
+    });
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+    REQUIRE(br.GetBonds() == bonds);
+    REQUIRE(br.GetFlushCount() == sweeps);
+    br.DIV(3U, o1, o2);
+    qbridge_permute(ref, n, [&](bitCapIntOcl x) {
+        const bitCapIntOcl v = qbridge_get(x, o1) | (qbridge_get(x, o2) << 2U);
+        return (v % 3U) ? x : qbridge_put(qbridge_put(x, o1, v / 3U), o2, 0U);
+    });
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+
+    br.CMULModNOut(3U, 4U, o1, o2, { 12U });
+    ref->SetReg(9U, 2U, ZERO_BCI);
+    qbridge_permute(ref, n,
+        [&](bitCapIntOcl x) { return qbridge_bit(x, 12U) ? (x ^ (((3U * qbridge_get(x, o1)) & 3U) << 9U)) : x; });
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+    br.CIMULModNOut(3U, 4U, o1, o2, { 12U });
+    qbridge_permute(ref, n,
+        [&](bitCapIntOcl x) { return qbridge_bit(x, 12U) ? (x ^ (((3U * qbridge_get(x, o1)) & 3U) << 9U)) : x; });
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+
+    br.POWModNOut(3U, 4U, o1, o2);
+    qbridge_permute(ref, n, [&](bitCapIntOcl x) { return x ^ ((qbridge_bit(x, 7U) ? 3U : 1U) << 9U); });
+    br.IndexedADC(o1, { 11U, 12U }, 9U, table); // the carry is entangled: collapse it alike in both
+    {
+        QInterfacePtr r0 = ref->Clone(), r1 = ref->Clone();
+        for (int c = 0; c < 2; ++c) {
+            QInterfacePtr r = c ? r1 : r0;
+            if ((c ? r->Prob(9U) : (ONE_R1_F - r->Prob(9U))) < (real1_f)0.001f) {
+                continue;
+            }
+            r->ForceM(9U, c != 0);
+            if (c) {
+                r->X(9U);
+            }
+            qbridge_permute(r, n, [&](bitCapIntOcl x) {
+                const bitCapIntOcl v = qbridge_get(x, { 11U, 12U }) + table[qbridge_get(x, o1)] + c;
+                return qbridge_bit(x, 9U) ? x : qbridge_put(x, { 11U, 12U, 9U }, v);
+            });
+        }
+        const real1_f f0 = qbridge_fidelity(br, r0, n), f1 = qbridge_fidelity(br, r1, n);
+        REQUIRE(std::max(f0, f1) > (real1_f)0.999f);
+        ref = (f0 > f1) ? r0 : r1;
+    }
+
+    // Scattered registers, then more gates: a stale canonical form would show here.
+    stir(true);
+    const std::vector<bitLenInt> bonds2 = br.GetBonds();
+    const size_t sweeps2 = br.GetFlushCount();
+    br.INC(5U, scat);
+    qbridge_permute(ref, n, [&](bitCapIntOcl x) { return qbridge_put(x, scat, (qbridge_get(x, scat) + 5U) & 7U); });
+    br.Hash(scat2, table);
+    qbridge_permute(ref, n, [&](bitCapIntOcl x) { return qbridge_put(x, scat2, table[qbridge_get(x, scat2)]); });
+    br.INCS(1U, o1, 12U);
+    ref->INCS(1U, 7U, 2U, 12U);
+    REQUIRE(br.GetBonds() == bonds2);
+    REQUIRE(br.GetFlushCount() == sweeps2);
+    REQUIRE(br.GetTruncationCount() == truncations);
+    stir(true);
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+
+    REQUIRE_THROWS_AS(br.MUL(3U, { 5U, 6U }, { 7U, 8U }), std::domain_error);
+    REQUIRE_THROWS_AS(br.Hash({ 6U, 7U }, table), std::domain_error);
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+}
+#endif
+
+TEST_CASE("test_qbridge_deferred_center", "[qbridge]")
+{
+    // A deferred gate left of the centre used to strand the centre's patch on the host, with no engine.
+    const bitLenInt n = 9U;
+    QBridge br({ QINTERFACE_CPU }, n, 8U, 3U);
+    QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
+    qbridge_random_circuit(br, ref, n, 3, 83U);
+    REQUIRE_FLOAT(br.Prob(8U), ref->Prob(8U));
+    {
+        QBridgeDeferred d(br);
+        br.CNOT(0U, 4U);
+        br.H(8U);
+    }
+    ref->CNOT(0U, 4U);
+    ref->H(8U);
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+
+    // A long deferred block of in-patch and bridged gates used to underflow in single precision.
+    {
+        QBridgeDeferred d(br);
+        for (int i = 0; i < 100; ++i) {
+            br.CNOT(4U, 6U);
+            br.H(3U);
+            br.CNOT(1U, 5U);
+            br.X(7U);
+            ref->CNOT(4U, 6U);
+            ref->H(3U);
+            ref->CNOT(1U, 5U);
+            ref->X(7U);
+        }
+    }
+    REQUIRE(qbridge_fidelity(br, ref, n) > (real1_f)0.999f);
+}
+
 TEST_CASE("test_qbridge_engine_width", "[qbridge]")
 {
     // Bridged gates grow bonds on the host only: no patch engine is ever wider than its data qubits

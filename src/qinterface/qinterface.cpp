@@ -906,9 +906,8 @@ void QInterface::MultiShotMeasureMask(
         return;
     }
 
-    par_for(0U, shots, [&](const bitCapIntOcl& shot, const unsigned& cpu) {
-        shotsArray[shot] = (uint64_t)SampleClone(qPowers);
-    });
+    par_for(0U, shots,
+        [&](const bitCapIntOcl& shot, const unsigned& cpu) { shotsArray[shot] = (uint64_t)SampleClone(qPowers); });
 }
 
 bool QInterface::TryDecompose(bitLenInt start, QInterfacePtr dest, real1_f error_tol)
