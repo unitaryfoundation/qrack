@@ -1331,7 +1331,8 @@ bitLenInt QEngineCPU::Compose(QEngineCPUPtr toCopy)
     StateVectorPtr nStateVec = AllocStateVec((bitCapIntOcl)nMaxQPower);
 
     const unsigned numCores = GetConcurrencyLevel();
-    if (isSparse && (stateVec->is_sparse() || toCopy->stateVec->is_sparse())) {
+    // (Both must be sparse, to iterate over keys. The dense loop reads and writes either representation.)
+    if (isSparse && toCopy->isSparse && (stateVec->is_sparse() || toCopy->stateVec->is_sparse())) {
         std::unique_ptr<real1[]> fidelityLoss = std::unique_ptr<real1[]>(new real1[numCores]());
         ParallelFuncSparse fn = [&](const bitCapInt& lcv, const unsigned& cpu) {
             const complex amp = stateVec->read(lcv & startMask) * toCopy->stateVec->read((lcv & endMask) >> qubitCount);

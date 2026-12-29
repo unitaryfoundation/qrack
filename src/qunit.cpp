@@ -531,7 +531,7 @@ bitLenInt QUnit::Allocate(bitLenInt start, bitLenInt length)
     }
 
     QUnitPtr nQubits = std::make_shared<QUnit>(engines, length, ZERO_BCI, rand_generator, phaseFactor, doNormalize,
-        randGlobalPhase, useHostRam, devID, useRDRAND, false, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
+        randGlobalPhase, useHostRam, devID, useRDRAND, isSparse, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
         separabilityThreshold);
     nQubits->SetReactiveSeparate(isReactiveSeparate);
     nQubits->SetTInjection(useTGadget);
@@ -4102,7 +4102,7 @@ real1_f QUnit::SumSqrDiff(QUnitPtr toCompare)
 QInterfacePtr QUnit::Clone()
 {
     QUnitPtr copyPtr = std::make_shared<QUnit>(engines, qubitCount, ZERO_BCI, rand_generator, phaseFactor, doNormalize,
-        randGlobalPhase, useHostRam, devID, useRDRAND, false, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
+        randGlobalPhase, useHostRam, devID, useRDRAND, isSparse, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
         separabilityThreshold);
 
     return CloneBody(copyPtr, false);
@@ -4110,7 +4110,7 @@ QInterfacePtr QUnit::Clone()
 QInterfacePtr QUnit::Copy()
 {
     QUnitPtr copyPtr = std::make_shared<QUnit>(engines, qubitCount, ZERO_BCI, rand_generator, phaseFactor, doNormalize,
-        randGlobalPhase, useHostRam, devID, useRDRAND, false, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
+        randGlobalPhase, useHostRam, devID, useRDRAND, isSparse, (real1_f)amplitudeFloor, deviceIDs, thresholdQubits,
         separabilityThreshold);
 
     return CloneBody(copyPtr, true);

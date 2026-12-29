@@ -7808,6 +7808,29 @@ static void qbridge_random_circuit(QBridge& br, QInterfacePtr ref, bitLenInt n, 
     }
 }
 
+TEST_CASE("test_sparse_get_state_partly_separable", "[sparse]")
+{
+    // PyQrack issue #48: Copy() and Clone() of a sparse QUnit must stay sparse, or else composing their separable
+    // qubits with entangled ones mixes sparse and dense engines.
+    qrack_rand_gen_ptr rgen = std::make_shared<qrack_rand_gen>(48U);
+    QInterfacePtr q = CreateQuantumInterface({ QINTERFACE_QUNIT, QINTERFACE_CPU }, 4U, ZERO_BCI, rgen, ONE_CMPLX, false,
+        true, false, -1, false, true);
+    q->H(0U);
+    q->CNOT(0U, 1U);
+
+    real1 probs[16U];
+    complex ket[16U];
+    for (const QInterfacePtr& r : { q, q->Clone(), q->Copy() }) {
+        r->GetProbs(probs);
+        r->GetQuantumState(ket);
+        for (size_t i = 0U; i < 16U; ++i) {
+            const real1_f p = (!i || (i == 3U)) ? HALF_R1_F : ZERO_R1_F;
+            REQUIRE_FLOAT(probs[i], p);
+            REQUIRE_FLOAT(norm(ket[i]), p);
+        }
+    }
+}
+
 TEST_CASE("test_qbridge_exact", "[qbridge]")
 {
     // With enough bond qubits, every patch count, open or ring, must reproduce the exact state,
