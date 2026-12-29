@@ -408,8 +408,9 @@ void QBridge::HostTwoQubit(bitLenInt a, bitLenInt b, const complex* G)
     OpList Ad, Bd;
     OpSchmidt(G, Ad, Bd);
 
-    // Eager gate between chain neighbours: one-step apply-and-truncate (see FastTwoQubit).
-    if (useFastGate && !isRing && !deferring && !lazyBonds && hostT.empty() && touched.empty() &&
+    // Eager gate between chain neighbours: one-step apply-and-truncate (see FastTwoQubit). On a ring, Sweep() keeps the
+    // same canonical form with the wrap index open at both ends, so every cut but the wrap cut qualifies.
+    if (useFastGate && !deferring && !lazyBonds && hostT.empty() && touched.empty() &&
         (((pa + 1U) == pb) || ((pb + 1U) == pa))) {
         if (pa < pb) {
             FastTwoQubit(pa, (size_t)1U << ia, Ad, (size_t)1U << ib, Bd);
@@ -1364,7 +1365,8 @@ std::vector<bitLenInt> QBridge::Span(const std::set<bitLenInt>& ps) const
 
 bool QBridge::IsFastPair(const std::vector<bitLenInt>& path) const
 {
-    return (path.size() == 2U) && useFastGate && !isRing && !deferring && !lazyBonds && hostT.empty() &&
+    // (path[0U] > path[1U] only for the wrap cut of a ring.)
+    return (path.size() == 2U) && (path[0U] < path[1U]) && useFastGate && !deferring && !lazyBonds && hostT.empty() &&
         touched.empty();
 }
 
@@ -3337,6 +3339,13 @@ std::vector<std::pair<std::vector<bool>, unsigned>> QBridge::SampleGroups(unsign
                             pr += std::norm(M[(w * D + d) * Rr + r]);
                         }
                     }
+                } else if ((k + 1U) == patchCount) {
+                    // Closing the ring is a trace over the wrap index.
+                    complex tr(ZERO_R1, ZERO_R1);
+                    for (size_t w = 0U; w < std::min(W, Rr); ++w) {
+                        tr += M[(w * D + d) * Rr + w];
+                    }
+                    pr = std::norm(tr);
                 } else {
                     const std::vector<complex>& Rn = R[k + 1U];
                     complex acc(ZERO_R1, ZERO_R1);
