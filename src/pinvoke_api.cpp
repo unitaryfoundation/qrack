@@ -4711,6 +4711,12 @@ MICROSOFT_QUANTUM_DECL void qbridge_end_deferred(
 MICROSOFT_QUANTUM_DECL
     void qbridge_flush(_In_ uintq bid){ QBRIDGE_LOCK_GUARD_VOID(bid) QBRIDGE_TRY(bid, bridge->Flush()) }
 
+MICROSOFT_QUANTUM_DECL void qbridge_set_fit_sweeps(_In_ uintq bid, _In_ uintq sweeps)
+{
+    QBRIDGE_LOCK_GUARD_VOID(bid)
+    QBRIDGE_TRY(bid, bridge->SetFitSweeps((unsigned)sweeps))
+}
+
 MICROSOFT_QUANTUM_DECL void qbridge_measure_shots(
     _In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q, _In_ uintq s, _In_reads_(s) uintq* m)
 {

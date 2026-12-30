@@ -187,6 +187,7 @@ QBridge::QBridge(std::vector<QInterfaceEngine> eng, bitLenInt qBitCount, bitLenI
     , maxBonds(mb)
     , lazyBonds(lazy)
     , maxPatchQubits(maxPatchQb)
+    , fitSweeps(0U)
     , isBorn(born)
     , engines(eng)
     , rand_generator(rgp)
@@ -3010,6 +3011,18 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
         B.a.swap(nb);
         bond[k] = bondBits(m);
     }
+    // Truncating one cut alone is already optimal. With two or more, the cuts affect each other.
+    std::vector<Tensor> target;
+    if (fitSweeps && !exactOnly && !isBorn && ((lo + 1U) < end)) {
+        size_t over = 0U;
+        for (bitLenInt k = lo; k < end; ++k) {
+            over += (bond[k] > maxBonds) ? 1U : 0U;
+        }
+        if (over > 1U) {
+            target.assign(T.begin() + (lo - start), T.end());
+        }
+    }
+    const size_t oTruncations = truncations;
     // Right-isometric back down to `lo`, truncating each cut.
     for (bitLenInt k = end; k > lo; --k) {
         Tensor& M = T[k - start];
@@ -3064,6 +3077,15 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
         P.a.swap(np);
         bond[k - 1U] = bondBits(kk);
     }
+    if (!target.empty() && (truncations > (oTruncations + 1U))) {
+        std::vector<Tensor> F(std::make_move_iterator(T.begin() + (lo - start)), std::make_move_iterator(T.end()));
+        Refit(target, F);
+        std::move(F.begin(), F.end(), T.begin() + (lo - start));
+        for (bitLenInt k = lo; k < end; ++k) {
+            bond[k] = bondBits(T[k - start].r);
+        }
+    }
+    target.clear();
     if (!toEngine) {
         // StoreTensor() normalizes each patch, but tensors that stay on the host do not pass through it. The norm of
         // the state gathers in the centre: rescale it, or it shrinks with every write-back, until its Gram matrix
@@ -3091,6 +3113,179 @@ void QBridge::Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine)
         }
     }
     center = lo;
+}
+
+void QBridge::Refit(const std::vector<Tensor>& target, std::vector<Tensor>& T)
+{
+    // By Dan Strano and (Anthropic) Claude.
+    //
+    // With every patch but p isometric, the best patch p is just the target, projected on the others:
+    //     C[m, d, x] = sum_{l, r} L[l, m] target_p[l, d, r] R[r, x],
+    // where L and R are overlaps of the target with (the conjugate of) T, left and right of p. The norm of C is the
+    // overlap. It can't decrease, from one patch to the next. (On a ring, the wrap index is open at both ends, as in
+    // Sweep().)
+    typedef std::complex<double> cplxd;
+    typedef std::vector<complex> Env;
+    const size_t P = T.size();
+    const auto mul = [](const complex* a, size_t n, size_t k, const complex* b, size_t m, complex* o) {
+        std::fill(o, o + n * m, ZERO_CMPLX);
+        for (size_t i = 0U; i < n; ++i) {
+            for (size_t j = 0U; j < k; ++j) {
+                if (a[i * k + j] != ZERO_CMPLX) {
+                    cAxpy(o + i * m, b + j * m, m, a[i * k + j]);
+                }
+            }
+        }
+    };
+    const auto norm2 = [](const Tensor& t) {
+        double n = 0.0;
+        for (const complex& z : t.a) {
+            n += (double)norm(z);
+        }
+        return n;
+    };
+    // The d-slice of a patch, as a dense l x r matrix
+    const auto slice = [](const Tensor& t, size_t d, complex* o) {
+        for (size_t l = 0U; l < t.l; ++l) {
+            std::copy_n(&t.a[(l * t.d + d) * t.r], t.r, o + l * t.r);
+        }
+    };
+    const auto transpose = [](const Env& e, size_t rows, size_t cols) {
+        Env o(e.size());
+        for (size_t i = 0U; i < rows; ++i) {
+            for (size_t j = 0U; j < cols; ++j) {
+                o[j * rows + i] = e[i * cols + j];
+            }
+        }
+        return o;
+    };
+    const auto identity = [](size_t n) {
+        Env e(n * n, ZERO_CMPLX);
+        for (size_t i = 0U; i < n; ++i) {
+            e[i * n + i] = ONE_CMPLX;
+        }
+        return e;
+    };
+    const unsigned nc = GetConcurrencyLevel();
+    const auto reduce = [&](const std::vector<std::vector<cplxd>>& part) {
+        Env o(part[0U].size());
+        for (size_t i = 0U; i < o.size(); ++i) {
+            cplxd z(0.0, 0.0);
+            for (const auto& v : part) {
+                z += v[i];
+            }
+            o[i] = complex((real1)z.real(), (real1)z.imag());
+        }
+        return o;
+    };
+    // [target l, T l], from [target r, T r]
+    const auto moveLeft = [&](const Tensor& G, const Env& R, const Tensor& A) {
+        std::vector<std::vector<cplxd>> part(nc, std::vector<cplxd>(G.l * A.l));
+        ParRange(G.d, 16U, [&](size_t b, size_t e, unsigned th) {
+            Env g(G.l * G.r), x(G.l * A.r);
+            for (size_t d = b; d < e; ++d) {
+                slice(G, d, g.data());
+                mul(g.data(), G.l, G.r, R.data(), A.r, x.data());
+                for (size_t l = 0U; l < G.l; ++l) {
+                    for (size_t m = 0U; m < A.l; ++m) {
+                        const complex* a = &A.a[(m * A.d + d) * A.r];
+                        cplxd z(0.0, 0.0);
+                        for (size_t r = 0U; r < A.r; ++r) {
+                            z += cplxd(x[l * A.r + r]) * std::conj(cplxd(a[r]));
+                        }
+                        part[th][l * A.l + m] += z;
+                    }
+                }
+            }
+        });
+        return reduce(part);
+    };
+    // [target r, T r], from [target l, T l]
+    const auto moveRight = [&](const Tensor& G, const Env& L, const Tensor& A) {
+        const Env Lt = transpose(L, G.l, A.l);
+        std::vector<std::vector<cplxd>> part(nc, std::vector<cplxd>(G.r * A.r));
+        ParRange(G.d, 16U, [&](size_t b, size_t e, unsigned th) {
+            Env g(G.l * G.r), y(A.l * G.r);
+            for (size_t d = b; d < e; ++d) {
+                slice(G, d, g.data());
+                mul(Lt.data(), A.l, G.l, g.data(), G.r, y.data());
+                for (size_t m = 0U; m < A.l; ++m) {
+                    const complex* a = &A.a[(m * A.d + d) * A.r];
+                    for (size_t r = 0U; r < G.r; ++r) {
+                        const cplxd z(y[m * G.r + r]);
+                        for (size_t x = 0U; x < A.r; ++x) {
+                            part[th][r * A.r + x] += z * std::conj(cplxd(a[x]));
+                        }
+                    }
+                }
+            }
+        });
+        return reduce(part);
+    };
+    const auto best = [&](const Tensor& G, const Env& L, size_t ml, const Env& R, size_t mr) {
+        const Env Lt = transpose(L, G.l, ml);
+        Tensor C(ml, G.d, mr);
+        ParRange(G.d, 16U, [&](size_t b, size_t e, unsigned th) {
+            Env g(G.l * G.r), x(G.l * mr), y(ml * mr);
+            for (size_t d = b; d < e; ++d) {
+                slice(G, d, g.data());
+                mul(g.data(), G.l, G.r, R.data(), mr, x.data());
+                mul(Lt.data(), ml, G.l, x.data(), mr, y.data());
+                for (size_t m = 0U; m < ml; ++m) {
+                    std::copy_n(&y[m * mr], mr, &C.a[(m * G.d + d) * mr]);
+                }
+            }
+        });
+        return C;
+    };
+
+    const double before = norm2(T[0U]), total = norm2(target[P - 1U]);
+    if ((before <= 0.0) || (total <= 0.0)) {
+        return;
+    }
+    std::vector<Env> L(P), R(P);
+    L[0U] = identity(T[0U].l);
+    R[P - 1U] = identity(T[P - 1U].r);
+    for (size_t p = P - 1U; p > 0U; --p) {
+        R[p - 1U] = moveLeft(target[p], R[p], T[p]);
+    }
+    std::vector<Tensor> A = T;
+    double last = before;
+    Env q, r;
+    size_t m;
+    for (unsigned s = 0U; s < fitSweeps; ++s) {
+        for (size_t p = 0U; (p + 1U) < P; ++p) {
+            Tensor C = best(target[p], L[p], A[p].l, R[p], A[p].r);
+            LeftFactor(C.a, C.l * C.d, C.r, q, r, m);
+            C.r = m;
+            C.a.swap(q);
+            A[p] = std::move(C);
+            A[p + 1U].l = m;
+            L[p + 1U] = moveRight(target[p], L[p], A[p]);
+        }
+        for (size_t p = P - 1U; p > 0U; --p) {
+            Tensor C = best(target[p], L[p], A[p].l, R[p], A[p].r);
+            const size_t cols = C.d * C.r;
+            LeftFactor(transpose(C.a, C.l, cols), cols, C.l, q, r, m);
+            C.a = transpose(q, cols, m);
+            C.l = m;
+            A[p] = std::move(C);
+            A[p - 1U].r = m;
+            R[p - 1U] = moveLeft(target[p], R[p], A[p]);
+        }
+        A[0U] = best(target[0U], L[0U], A[0U].l, R[0U], A[0U].r);
+        const double now = norm2(A[0U]);
+        if (!(now > last)) {
+            break;
+        }
+        T = A;
+        const bool isDone = (now - last) < (1e-4 * total);
+        last = now;
+        if (isDone) {
+            break;
+        }
+    }
+    fidelityEstimate *= last / before;
 }
 
 void QBridge::CompressWrap(bool exactOnly)

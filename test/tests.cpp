@@ -7863,6 +7863,35 @@ TEST_CASE("test_qbridge_truncation", "[qbridge]")
     }
 }
 
+TEST_CASE("test_qbridge_refit", "[qbridge]")
+{
+    // One deferred block, truncated once, at its end: refitting can only bring that closer to the exact state.
+    const bitLenInt n = 12U;
+    for (const bool isRing : { false, true }) {
+        for (unsigned seed = 1U; seed < 6U; ++seed) {
+            real1_f f[2U];
+            for (unsigned s = 0U; s < 2U; ++s) {
+                QBridge br({ QINTERFACE_CPU }, n, 1U, 4U, isRing);
+                br.SetFitSweeps(s ? 8U : 0U);
+                QInterfacePtr ref = CreateQuantumInterface(QINTERFACE_CPU, n, ZERO_BCI);
+                br.BeginDeferred();
+                qbridge_random_circuit(br, ref, n, 2, seed);
+                br.EndDeferred();
+                f[s] = qbridge_fidelity(br, ref, n);
+                for (const bitLenInt& b : br.GetBonds()) {
+                    REQUIRE(b <= 1U);
+                }
+                if (!isRing) {
+                    REQUIRE(abs(f[s] - (real1_f)br.GetFidelityEstimate()) < (real1_f)0.01f);
+                }
+            }
+            if (!isRing) {
+                REQUIRE(f[1U] > (f[0U] - (real1_f)0.001f));
+            }
+        }
+    }
+}
+
 TEST_CASE("test_qbridge_deferred", "[qbridge]")
 {
     // Three CNOTs across the cut, then two undone: the result carries 1 ebit across the cut, so

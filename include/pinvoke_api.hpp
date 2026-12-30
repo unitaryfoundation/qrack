@@ -412,6 +412,7 @@ MICROSOFT_QUANTUM_DECL void qbridge_hash(_In_ uintq bid, _In_ uintq n, _In_reads
 MICROSOFT_QUANTUM_DECL void qbridge_begin_deferred(_In_ uintq bid);
 MICROSOFT_QUANTUM_DECL void qbridge_end_deferred(_In_ uintq bid);
 MICROSOFT_QUANTUM_DECL void qbridge_flush(_In_ uintq bid);
+MICROSOFT_QUANTUM_DECL void qbridge_set_fit_sweeps(_In_ uintq bid, _In_ uintq sweeps);
 MICROSOFT_QUANTUM_DECL void qbridge_measure_shots(
     _In_ uintq bid, _In_ uintq n, _In_reads_(n) uintq* q, _In_ uintq s, _In_reads_(s) uintq* m);
 MICROSOFT_QUANTUM_DECL void qbridge_measure_shots_words(

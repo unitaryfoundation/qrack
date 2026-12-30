@@ -70,6 +70,8 @@ protected:
     bitLenInt maxBonds;
     bitLenInt lazyBonds;
     bitLenInt maxPatchQubits;
+    // Alternating least-squares sweeps after a truncating Sweep() (see Refit); 0: none
+    unsigned fitSweeps;
     bool isBorn;
     std::vector<QInterfaceEngine> engines;
     qrack_rand_gen_ptr rand_generator;
@@ -225,6 +227,12 @@ protected:
     void StoreTensor(bitLenInt p, const Tensor& t);
     std::vector<size_t> Select(const std::vector<real1>& sv, bool exactOnly);
     void Sweep(bitLenInt lo, bitLenInt hi, bool exactOnly, bool toEngine = true);
+    /**
+     * Refit patches lo...hi, just truncated by Sweep(), to the state from before truncation ("target", left-isometric
+     * up to a centre at hi). Each patch in turn is replaced by the best one for the others as they are, and bonds stay
+     * at most as they were. T must have its centre at lo, on entry and on return.
+     */
+    void Refit(const std::vector<Tensor>& target, std::vector<Tensor>& T);
     void CompressWrap(bool exactOnly);
     void Compress(bool exactOnly, bool toEngine = true);
     bool OverBudget() const;
@@ -265,6 +273,13 @@ public:
     /** Widest patch engine ever allocated (data + bond qubits): the ancilla budget actually used. */
     bitLenInt GetPeakPatchQubits() const { return peakPatchQubits; }
     size_t GetFlushCount() const { return flushes; }
+    /**
+     * After a sweep truncates 2 cuts or more, refit its patches to the state from before, in up to this many round
+     * trips (greedy truncation only). It is most useful with lazy bonds. The untruncated patches stay in host memory
+     * for it.
+     */
+    void SetFitSweeps(unsigned s) { fitSweeps = s; }
+    unsigned GetFitSweeps() const { return fitSweeps; }
 
     // --- gates ---
     void Mtrx(const complex* mtrx, bitLenInt q);
